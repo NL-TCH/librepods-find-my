@@ -100,6 +100,15 @@ fun StyledSwitch(
 
     val design = LocalDesign.current
 
+    if (design.system == me.kavishdevar.librepods.data.app.DesignSystem.COUI) {
+        io.github.suqi8.coui.kmp.basic.Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled
+        )
+        return
+    }
+
     val onColor =
         if (design.colorStyle == ColorStyle.Default) if (enabled) Color(0xFF34C759) else if (isDarkTheme) Color(0xFF5B5B5E) else Color(0xFFD1D1D6)
         else if (enabled) SwitchDefaults.colors().checkedTrackColor else SwitchDefaults.colors().disabledCheckedTrackColor

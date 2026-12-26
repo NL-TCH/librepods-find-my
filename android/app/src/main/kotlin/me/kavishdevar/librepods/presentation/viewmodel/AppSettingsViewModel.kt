@@ -6,13 +6,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import me.kavishdevar.librepods.audio.virtualmic.VirtualMicPrefs
+import me.kavishdevar.librepods.LibrePodsApplication
 import me.kavishdevar.librepods.billing.BillingManager
-import me.kavishdevar.librepods.data.xposed.XposedRemotePrefProvider
 import me.kavishdevar.librepods.database.app.AppSettingsEntity
 import me.kavishdevar.librepods.database.app.AppStateEntity
 import me.kavishdevar.librepods.repository.AppDataRepository
 import me.kavishdevar.librepods.services.LibrePodsAccessibilityService
+import me.kavishdevar.librepods.utils.XposedState
 
 data class AppUiState(
     val state: AppStateEntity = AppStateEntity(),
@@ -31,19 +31,9 @@ class AppSettingsViewModel(
     private val appDataRepository: AppDataRepository,
 ) : ViewModel() {
 
-    private val xposedRemotePref = XposedRemotePrefProvider.create()
-
-    private val vendorIdHook = MutableStateFlow(
-        xposedRemotePref.getBoolean("vendor_id_hook", false)
-    )
-
-    private val virtualMic = MutableStateFlow(
-        xposedRemotePref.getBoolean(VirtualMicPrefs.KEY_ENABLED, false)
-    )
-
-    private val virtualMicSpoofMode = MutableStateFlow(
-        xposedRemotePref.getBoolean(VirtualMicPrefs.KEY_SPOOF_CALL_MODE, false)
-    )
+    init {
+        XposedState.refreshRemotePrefs()
+    }
 
     private var _showResetDialog = MutableStateFlow(false)
 
@@ -55,10 +45,10 @@ class AppSettingsViewModel(
     }
 
     private val extras = combine(
-        vendorIdHook,
+        XposedState.vendorIdHookFlow,
         LibrePodsAccessibilityService.instance,
-    ) {
-        Pair(vendorIdHook, LibrePodsAccessibilityService.instance)
+    ) { vendorIdHookEnabled, accessibilityService ->
+        Pair(vendorIdHookEnabled, accessibilityService)
     }
 
     private val baseUiState = combine(
@@ -66,21 +56,21 @@ class AppSettingsViewModel(
         BillingManager.provider.isPremium,
         extras,
         _showResetDialog
-    ) { (state, settings), isPremium, (vendorIdHook, accessibilityService), _showResetDialog ->
+    ) { (state, settings), isPremium, (vendorIdHookEnabled, accessibilityService), _showResetDialog ->
         AppUiState(
             state = state,
             settings = settings,
             isPremium = isPremium,
-            vendorIdHook = vendorIdHook.value,
-            accessibilityServiceAvailable = accessibilityService.value != null,
+            vendorIdHook = vendorIdHookEnabled,
+            accessibilityServiceAvailable = accessibilityService != null,
             showResetDialog = _showResetDialog
         )
     }
 
     val uiState = combine(
         baseUiState,
-        virtualMic,
-        virtualMicSpoofMode
+        XposedState.virtualMicFlow,
+        XposedState.virtualMicSpoofModeFlow
     ) { base, virtualMic, spoofMode ->
         base.copy(
             virtualMic = virtualMic,
@@ -90,12 +80,12 @@ class AppSettingsViewModel(
         viewModelScope,
         SharingStarted.WhileSubscribed(5_000),
         AppUiState(
-            virtualMic = virtualMic.value,
-            virtualMicSpoofMode = virtualMicSpoofMode.value,
+            virtualMic = XposedState.virtualMicFlow.value,
+            virtualMicSpoofMode = XposedState.virtualMicSpoofModeFlow.value,
             state = appDataRepository.state.value,
             settings = appDataRepository.settings.value,
             isPremium = BillingManager.provider.isPremium.value,
-            vendorIdHook = vendorIdHook.value,
+            vendorIdHook = XposedState.isVendorIdHookEnabled,
             accessibilityServiceAvailable = LibrePodsAccessibilityService.instance.value != null,
             showResetDialog = _showResetDialog.value
         )
@@ -110,20 +100,25 @@ class AppSettingsViewModel(
     ) = appDataRepository.updateState(transform)
 
     fun setVendorIdHook(enabled: Boolean) {
-        xposedRemotePref.putBoolean("vendor_id_hook", enabled)
-        vendorIdHook.value = enabled
+        XposedState.setVendorIdHook(enabled)
+        LibrePodsApplication.instance?.let { app ->
+            me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs
+                .onVendorIdHookChanged(app, enabled)
+            app.ownerKeepAliveManager.refreshPrerequisites()
+            me.kavishdevar.librepods.findmy.CaseChargingSoundsController
+                .getInstance(app)
+                .refreshPrerequisites()
+        }
         me.kavishdevar.librepods.utils.SettingsSavedToast.show()
     }
 
     fun setVirtualMic(enabled: Boolean) {
-        xposedRemotePref.putBoolean(VirtualMicPrefs.KEY_ENABLED, enabled)
-        virtualMic.value = enabled
+        XposedState.setVirtualMic(enabled)
         me.kavishdevar.librepods.utils.SettingsSavedToast.show()
     }
 
     fun setVirtualMicSpoofMode(enabled: Boolean) {
-        xposedRemotePref.putBoolean(VirtualMicPrefs.KEY_SPOOF_CALL_MODE, enabled)
-        virtualMicSpoofMode.value = enabled
+        XposedState.setVirtualMicSpoofMode(enabled)
         me.kavishdevar.librepods.utils.SettingsSavedToast.show()
     }
 

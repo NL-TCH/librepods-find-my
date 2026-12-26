@@ -60,37 +60,607 @@ class LibrePodsAccessibilityService: AccessibilityService() {
             "com.motorola.camera2",
             "org.codeaurora.snapcam"
         )
+
+        private val BLUETOOTH_SETTINGS_PACKAGES = setOf(
+            "com.oplus.wirelesssettings",
+            "com.android.settings",
+            "com.google.android.settings"
+        )
+
+        private val DETAIL_SCREEN_KEYWORDS = listOf(
+            "unpair", "entkoppeln",
+            "forget", "vergessen",
+            "rename", "umbenennen",
+            "media audio", "medien-audio", "medienaudio",
+            "phone calls", "telefonanrufe",
+            "disconnect", "trennen",
+            "device details", "gerätedetails", "geraetedetails",
+            "bluetooth address", "mac-adresse", "mac address",
+            "use for", "verwenden für", "verwenden fuer",
+            "hd audio", "le audio",
+            "contact sharing", "kontaktfreigabe",
+            "spatial audio", "räumliches audio",
+            "in-ear", "im ohr"
+        )
+
+        private val LIST_SCREEN_EXCLUDE_KEYWORDS = listOf(
+            "paired devices", "gekoppelte geräte", "gekoppelte geraete",
+            "available devices", "verfügbare geräte", "verfuegbare geraete",
+            "other devices", "andere geräte", "andere geraete",
+            "previously connected", "zuvor verbunden",
+            "pair new device", "neues gerät koppeln", "neues geraet koppeln",
+            "visible to other devices", "für andere geräte sichtbar"
+        )
+
+        private val DIALOG_CLASS_KEYWORDS = listOf(
+            "dialog", "popup", "toast", "menu", "bottomsheet", "inputmethod", "permission"
+        )
+
+        private val VOLUME_SILENT_KEYWORDS = listOf(
+            "silent mode", "stummmodus", "lautlos", "stumm", "mute"
+        )
+
+        private val REGULAR_QS_GRID_KEYWORDS = listOf(
+            "wi-fi", "wlan", "flashlight", "taschenlampe",
+            "airplane", "flugmodus", "hotspot",
+            "mobile data", "mobile daten", "auto-rotate", "automatisch drehen"
+        )
+
+        private val NATIVE_NOISE_TILE_KEYWORDS = listOf(
+            "noise control", "geräuschkontrolle", "geräuschkontr."
+        )
+
+        @Volatile
+        private var suppressDetailUntilMs: Long = 0L
+
+        @Volatile
+        private var reenterCooldownUntilMs: Long = 0L
+
+        /**
+         * Called when [ColorOsAirPodsSettingsActivity] finishes after being launched via the
+         * Non-Root Accessibility `(i)` redirect, so returning to the underlying Bluetooth detail
+         * page smoothly pops straight back to the Bluetooth device list without looping.
+         */
+        fun notifyColorOsScreenClosed() {
+            val now = android.os.SystemClock.elapsedRealtime()
+            suppressDetailUntilMs = now + 2_500L
+            reenterCooldownUntilMs = now + 1_500L
+        }
     }
 
     private val pairingHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var detailRedirectRunnable: Runnable? = null
+    private var lastRedirectedAtMs: Long = 0L
+    private var pendingClickedAirPodsMac: String? = null
+    private var pendingClickedAtMs: Long = 0L
+    private var volumeControlsOverlay: me.kavishdevar.librepods.presentation.overlays.ColorOsVolumeControlsOverlay? = null
+    private var lastVolumeEvalMs: Long = 0L
+    private var volumeWatchdogRunnable: Runnable? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance.value = this
+        volumeControlsOverlay?.hide()
+        volumeControlsOverlay = me.kavishdevar.librepods.presentation.overlays.ColorOsVolumeControlsOverlay(this)
+    }
+
+    override fun onDestroy() {
+        hideVolumeOverlay()
+        super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         try {
-            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                val packageName = event.packageName?.toString() ?: return
-                val isCamera = cameraPackages.contains(packageName) || packageName.contains("camera", ignoreCase = true)
-                isCameraOpen.value = isCamera
+            when (event?.eventType) {
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                    // Ultra-fast O(1) filter: ignore all non-SystemUI content updates completely.
+                    val pkg = event.packageName?.toString() ?: return
+                    if (pkg != "com.android.systemui") return
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastVolumeEvalMs < 160L) return
+                    lastVolumeEvalMs = now
+                    evaluateVolumeSliderOverlay()
+                }
+                AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                    val packageName = event.packageName?.toString() ?: return
+                    if (packageName in BLUETOOTH_SETTINGS_PACKAGES) {
+                        handleBluetoothRowClick(event)
+                    }
+                }
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                    val packageName = event.packageName?.toString() ?: return
+                    val className = event.className?.toString().orEmpty()
+                    val isCamera = cameraPackages.contains(packageName) || packageName.contains("camera", ignoreCase = true)
+                    isCameraOpen.value = isCamera
 
-                if (autoConfirmPairing) {
-                    Log.i("AccessibilityService", "Pairing-Kandidat: pkg=$packageName cls=${event.className}")
+                    if (autoConfirmPairing) {
+                        Log.i("AccessibilityService", "Pairing-Kandidat: pkg=$packageName cls=$className")
 
-                    // Eigene Karte schliessen: sie liegt als Accessibility-Overlay ueber dem
-                    // System-Dialog und verdeckt dessen Schaltflaechen.
-                    runCatching {
-                        (application as? me.kavishdevar.librepods.LibrePodsApplication)
-                            ?.proximityCardWindow?.close()
+                        // Eigene Karte schliessen: sie liegt als Accessibility-Overlay ueber dem
+                        // System-Dialog und verdeckt dessen Schaltflaechen.
+                        runCatching {
+                            (application as? me.kavishdevar.librepods.LibrePodsApplication)
+                                ?.proximityCardWindow?.close()
+                        }
+
+                        confirmPairingAttempt(0)
                     }
 
-                    confirmPairingAttempt(0)
+                    if (packageName == "com.android.systemui") {
+                        lastVolumeEvalMs = android.os.SystemClock.elapsedRealtime()
+                        evaluateVolumeSliderOverlay()
+                    } else if (packageName != this.packageName) {
+                        hideVolumeOverlay()
+                    }
+
+                    handleBluetoothDetailRedirect(packageName, className)
                 }
             }
         } catch (e: Exception) {
             Log.e("OptionalAccessibility", "Error handling accessibility event", e)
+        }
+    }
+
+    private fun hideVolumeOverlay() {
+        volumeWatchdogRunnable?.let { pairingHandler.removeCallbacks(it) }
+        volumeWatchdogRunnable = null
+        volumeControlsOverlay?.hide()
+    }
+
+    private fun scheduleVolumeWatchdog() {
+        volumeWatchdogRunnable?.let { pairingHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (volumeControlsOverlay?.isVisible == true) {
+                evaluateVolumeSliderOverlay()
+            }
+        }
+        volumeWatchdogRunnable = r
+        pairingHandler.postDelayed(r, 350L)
+    }
+
+    private fun evaluateVolumeSliderOverlay() {
+        if (!me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isEnabled(this) ||
+            me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isNativeHooksEnabled(this)
+        ) {
+            hideVolumeOverlay()
+            return
+        }
+
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        if (pm?.isInteractive == false ||
+            me.kavishdevar.librepods.xposed.coloros.isDisplayLandscape(this)
+        ) {
+            hideVolumeOverlay()
+            return
+        }
+
+        val connectedAirPods = LibrePodsService.instance?.devices?.value?.values
+            ?.filterIsInstance<me.kavishdevar.librepods.core.devices.AppleDevice>()
+            ?.firstOrNull {
+                it.connectionState.value == me.kavishdevar.librepods.core.devices.ConnectionState.CONNECTED
+            }
+        if (connectedAirPods == null) {
+            hideVolumeOverlay()
+            return
+        }
+
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        val density = dm.density
+
+        val airPodsNames = buildList {
+            connectedAirPods.metadata.value.name.trim().takeIf { it.length >= 3 }?.let { add(it.lowercase(java.util.Locale.ROOT)) }
+            runCatching { connectedAirPods.bluetoothDevice.name }.getOrNull()?.trim()?.takeIf { it.length >= 3 }
+                ?.let { add(it.lowercase(java.util.Locale.ROOT)) }
+        }
+
+        val roots = buildList {
+            runCatching { windows }.getOrNull()?.forEach { w ->
+                val r = w.root
+                if (r != null && r.packageName?.toString() == "com.android.systemui") add(r)
+            }
+            rootInActiveWindow?.takeIf { it.packageName?.toString() == "com.android.systemui" }?.let { active ->
+                if (none { it == active }) add(active)
+            }
+        }
+
+        if (roots.isEmpty()) {
+            hideVolumeOverlay()
+            return
+        }
+
+        var matchedSilentRect: android.graphics.Rect? = null
+        var matchedWindow = false
+        val diagSamples = mutableListOf<String>()
+
+        for (root in roots) {
+            var hasNativeNoiseControl = false
+            var hasCenteredAirPodsHeader = false
+            var hasTallCenteredSlider = false
+            var silentRect: android.graphics.Rect? = null
+            val visibleQsTiles = mutableSetOf<String>()
+
+            fun scan(node: android.view.accessibility.AccessibilityNodeInfo?, depth: Int) {
+                if (node == null || depth > 18 || hasNativeNoiseControl) return
+                val rect = android.graphics.Rect()
+                node.getBoundsInScreen(rect)
+                val visible = rect.width() > 0 && rect.height() > 0 && node.isVisibleToUser
+
+                val t = node.text?.toString()?.trim().orEmpty()
+                val d = node.contentDescription?.toString()?.trim().orEmpty()
+                val tLow = t.lowercase(java.util.Locale.ROOT)
+                val dLow = d.lowercase(java.util.Locale.ROOT)
+                val label = if (tLow.isNotEmpty()) tLow else dLow
+
+                if (visible) {
+                    if (label.isNotEmpty() && label.length <= 36) {
+                        if (NATIVE_NOISE_TILE_KEYWORDS.any { label.contains(it) }) {
+                            hasNativeNoiseControl = true
+                            return
+                        }
+                        // Track regular Control Center grid tiles that are actually visible to the user
+                        // (e.g. Wi-Fi, Flashlight, OShare, Hotspot) so normal Control Center never triggers.
+                        for (kw in REGULAR_QS_GRID_KEYWORDS) {
+                            if (label == kw || (label.length <= 20 && label.contains(kw))) {
+                                visibleQsTiles.add(kw)
+                                break
+                            }
+                        }
+                        if (!hasCenteredAirPodsHeader &&
+                            rect.top in (screenH * 0.08f).toInt()..(screenH * 0.30f).toInt() &&
+                            rect.centerX() in (screenW * 0.34f).toInt()..(screenW * 0.66f).toInt() &&
+                            airPodsNames.any { label.contains(it) }
+                        ) {
+                            hasCenteredAirPodsHeader = true
+                            diagSamples.add("hdr='$label'@${rect.toShortString()}")
+                        }
+                        // In ColorOS 17 Expanded Volume Slider, the "Silent mode" label sits near ~82-86% Y
+                        // (circle top ~76% Y). Require the label itself to be below 75% Y.
+                        if (silentRect == null &&
+                            rect.top > (screenH * 0.75f).toInt() &&
+                            rect.width() < (screenW * 0.48f).toInt() &&
+                            VOLUME_SILENT_KEYWORDS.any { label == it || label.contains(it) }
+                        ) {
+                            var tileRect = android.graphics.Rect(rect)
+                            var cur: android.view.accessibility.AccessibilityNodeInfo? = node
+                            val minTileH = (76f * density).toInt()
+                            val maxTileH = (180f * density).toInt()
+                            val maxTileW = (180f * density).toInt()
+                            for (step in 0..3) {
+                                val p = cur?.parent ?: break
+                                val pr = android.graphics.Rect()
+                                p.getBoundsInScreen(pr)
+                                if (pr.height() in minTileH..maxTileH && pr.width() in minTileH..maxTileW) {
+                                    tileRect = pr
+                                    break
+                                }
+                                if (pr.width() > screenW * 0.6f) break
+                                cur = p
+                            }
+                            if (tileRect.height() < minTileH) {
+                                tileRect.top = (tileRect.top - (70f * density).toInt()).coerceAtLeast((screenH * 0.72f).toInt())
+                            }
+                            silentRect = tileRect
+                            diagSamples.add("silent='$label'@${tileRect.toShortString()}")
+                        }
+                    }
+
+                    // Expanded Volume Slider has a tall centered glass pill (~26% W, ~40% H, ~50% X).
+                    if (!hasTallCenteredSlider &&
+                        rect.height() > rect.width() * 1.45f &&
+                        rect.height() > (screenH * 0.28f).toInt() &&
+                        rect.width() in (screenW * 0.12f).toInt()..(screenW * 0.44f).toInt() &&
+                        rect.centerX() in (screenW * 0.40f).toInt()..(screenW * 0.60f).toInt() &&
+                        rect.top in (screenH * 0.18f).toInt()..(screenH * 0.42f).toInt()
+                    ) {
+                        hasTallCenteredSlider = true
+                        diagSamples.add("slider=${node.className?.toString()?.substringAfterLast('.')}@${rect.toShortString()}")
+                    }
+                }
+
+                for (i in 0 until node.childCount) {
+                    scan(node.getChild(i), depth + 1)
+                    if (hasNativeNoiseControl) return
+                }
+            }
+
+            scan(root, 0)
+            val isExpandedVolume = !hasNativeNoiseControl &&
+                visibleQsTiles.size < 2 &&
+                silentRect != null &&
+                (hasCenteredAirPodsHeader || hasTallCenteredSlider)
+            if (isExpandedVolume) {
+                Log.i(
+                    "ColorOsVolumeOverlay",
+                    "Matched Expanded Volume Slider: qsTiles=$visibleQsTiles hdr=$hasCenteredAirPodsHeader slider=$hasTallCenteredSlider samples=$diagSamples"
+                )
+                matchedSilentRect = silentRect
+                matchedWindow = true
+                break
+            } else if (hasCenteredAirPodsHeader || silentRect != null || hasTallCenteredSlider) {
+                Log.i(
+                    "ColorOsVolumeOverlay",
+                    "Skipped SysUI window: qsTiles=$visibleQsTiles hdr=$hasCenteredAirPodsHeader slider=$hasTallCenteredSlider silent=${silentRect != null} nativeNoise=$hasNativeNoiseControl samples=$diagSamples"
+                )
+            }
+        }
+
+        if (matchedWindow) {
+            volumeControlsOverlay?.show(connectedAirPods, matchedSilentRect, screenW, screenH)
+            scheduleVolumeWatchdog()
+        } else {
+            hideVolumeOverlay()
+        }
+    }
+
+    private data class KnownAirPodsCandidate(
+        val mac: String,
+        val names: List<String>
+    )
+
+    private fun knownAirPodsCandidates(): List<KnownAirPodsCandidate> {
+        val byMac = LinkedHashMap<String, MutableSet<String>>()
+
+        fun addCandidate(mac: String?, vararg names: String?) {
+            val normalizedMac = mac?.trim()?.uppercase(java.util.Locale.ROOT)
+                ?.takeIf { it.isNotBlank() } ?: return
+            val set = byMac.getOrPut(normalizedMac) { linkedSetOf() }
+            set.add(normalizedMac)
+            for (name in names) {
+                name?.trim()?.takeIf { it.length >= 3 }?.let { set.add(it) }
+            }
+        }
+
+        // 1. Live / known AppleDevices in LibrePodsService
+        LibrePodsService.instance?.devices?.value?.values
+            ?.filterIsInstance<me.kavishdevar.librepods.core.devices.AppleDevice>()
+            ?.forEach { dev ->
+                addCandidate(
+                    dev.macAddress.value,
+                    dev.metadata.value.name,
+                    runCatching { dev.bluetoothDevice.name }.getOrNull()
+                )
+            }
+
+        // 2. Persisted local known AirPods MACs + bonded Bluetooth names (works when disconnected / without Root)
+        val localKnownMacs = me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs
+            .getLocalKnownAirPods(this)
+        val bonded = runCatching {
+            getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.bondedDevices
+        }.getOrNull().orEmpty()
+        for (bt in bonded) {
+            val addr = runCatching { bt.address }.getOrNull()?.uppercase(java.util.Locale.ROOT) ?: continue
+            val btName = runCatching { bt.name }.getOrNull()
+            if (addr in localKnownMacs || addr in byMac ||
+                btName?.contains("airpods", ignoreCase = true) == true
+            ) {
+                addCandidate(addr, btName)
+            }
+        }
+        for (mac in localKnownMacs) {
+            addCandidate(mac)
+        }
+
+        return byMac.map { (mac, names) -> KnownAirPodsCandidate(mac, names.toList()) }
+    }
+
+    private fun matchKnownAirPods(texts: List<String>): String? {
+        if (texts.isEmpty()) return null
+        val candidates = knownAirPodsCandidates()
+        if (candidates.isEmpty()) return null
+        val lowerTexts = texts.map { it.trim().lowercase(java.util.Locale.ROOT) }.filter { it.isNotEmpty() }
+        return candidates.firstOrNull { candidate ->
+            candidate.names.any { name ->
+                val needle = name.trim().lowercase(java.util.Locale.ROOT)
+                needle.length >= 3 && lowerTexts.any { it.contains(needle) }
+            }
+        }?.mac
+    }
+
+    /**
+     * Tracks taps on the `(i)` / "Device settings" button next to a known AirPods row in
+     * Bluetooth Settings so that the immediately following Device Detail window can be
+     * redirected instantaneously without waiting for full detail-view inflation.
+     */
+    private fun handleBluetoothRowClick(event: AccessibilityEvent) {
+        if (!me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isEnabled(this)) return
+        val source = event.source ?: return
+        val viewId = source.viewIdResourceName.orEmpty().lowercase(java.util.Locale.ROOT)
+        val desc = source.contentDescription?.toString().orEmpty().lowercase(java.util.Locale.ROOT)
+        val looksLikeDetailButton =
+            viewId.contains("devicedetails") ||
+                viewId.contains("device_details") ||
+                viewId.contains("settings_button") ||
+                desc.contains("device settings") ||
+                desc.contains("geräteeinstellungen") ||
+                desc.contains("geraeteeinstellungen") ||
+                desc.contains("details")
+        if (!looksLikeDetailButton) return
+
+        // Walk up to the RecyclerView row container to read the device title next to the `(i)` icon.
+        var row: android.view.accessibility.AccessibilityNodeInfo? = source
+        var matchedMac: String? = null
+        for (step in 0..4) {
+            val parent = row?.parent ?: break
+            val rowTexts = mutableListOf<String>()
+            collectNodeTexts(parent, rowTexts, depth = 0)
+            // Stop climbing if we accidentally reached the whole RecyclerView list
+            val joined = rowTexts.joinToString("\n").lowercase(java.util.Locale.ROOT)
+            if (LIST_SCREEN_EXCLUDE_KEYWORDS.any { joined.contains(it) }) break
+            matchedMac = matchKnownAirPods(rowTexts)
+            if (matchedMac != null) break
+            row = parent
+        }
+
+        if (matchedMac != null) {
+            pendingClickedAirPodsMac = matchedMac
+            pendingClickedAtMs = android.os.SystemClock.elapsedRealtime()
+            Log.i("AccessibilityService", "Tracked Bluetooth (i) tap for AirPods $matchedMac")
+            // Also schedule a short fallback check in case the OEM replaces a Fragment in-place
+            // without emitting TYPE_WINDOW_STATE_CHANGED.
+            detailRedirectRunnable?.let { pairingHandler.removeCallbacks(it) }
+            val r = Runnable { checkBluetoothDetailAttempt(attempt = 0, className = "after_click") }
+            detailRedirectRunnable = r
+            pairingHandler.postDelayed(r, 140L)
+        }
+    }
+
+    /**
+     * Non-Root ColorOS 17 Bluetooth `(i)` redirect:
+     * When the stock Bluetooth Device Detail window opens for a known AirPods device (meaning
+     * native Xposed hooks did not intercept it — e.g. Non-Root or `vendor_id_hook` OFF),
+     * immediately opens our rebuilt [ColorOsAirPodsSettingsActivity] on top.
+     */
+    private fun handleBluetoothDetailRedirect(packageName: String, className: String) {
+        if (packageName !in BLUETOOTH_SETTINGS_PACKAGES) return
+        val clsLower = className.lowercase(java.util.Locale.ROOT)
+        if (DIALOG_CLASS_KEYWORDS.any { clsLower.contains(it) }) return
+
+        if (!me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isEnabled(this)) return
+
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < suppressDetailUntilMs) {
+            // Returning from our ColorOS 17 screen: if we landed back on the underlying stock
+            // detail page (not the main Bluetooth list), pop it once so the user lands cleanly
+            // back in the Bluetooth device list.
+            val texts = mutableListOf<String>()
+            collectNodeTexts(rootInActiveWindow, texts, depth = 0)
+            val joinedLower = texts.joinToString("\n").lowercase(java.util.Locale.ROOT)
+            val isMainList = LIST_SCREEN_EXCLUDE_KEYWORDS.any { joinedLower.contains(it) }
+            suppressDetailUntilMs = 0L
+            reenterCooldownUntilMs = now + 1_200L
+            pendingClickedAirPodsMac = null
+            if (!isMainList) {
+                Log.i("AccessibilityService", "Returning from ColorOS 17 screen ($className) -> popping underlying Bluetooth detail")
+                pairingHandler.post {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                }
+            }
+            return
+        }
+        if (now < reenterCooldownUntilMs || now - lastRedirectedAtMs < 1_200L) return
+
+        val isKnownDetailActivity = clsLower.contains("deviceprofiles") ||
+            clsLower.contains("devicedetail") ||
+            clsLower.contains("bluetoothdevice") ||
+            clsLower.contains("subsettings")
+
+        // Fast path: user just tapped `(i)` on a known AirPods row and a detail Activity opened.
+        val pendingMac = pendingClickedAirPodsMac?.takeIf { now - pendingClickedAtMs <= 2_500L }
+        if (pendingMac != null && isKnownDetailActivity) {
+            val texts = mutableListOf<String>()
+            collectNodeTexts(rootInActiveWindow, texts, depth = 0)
+            val joinedLower = texts.joinToString("\n").lowercase(java.util.Locale.ROOT)
+            if (LIST_SCREEN_EXCLUDE_KEYWORDS.none { joinedLower.contains(it) }) {
+                pendingClickedAirPodsMac = null
+                launchColorOsSettingsForMac(pendingMac, reason = "click+$className")
+                return
+            }
+        }
+
+        detailRedirectRunnable?.let { pairingHandler.removeCallbacks(it) }
+        checkBluetoothDetailAttempt(attempt = 0, className = className)
+    }
+
+    private fun checkBluetoothDetailAttempt(attempt: Int, className: String) {
+        if (attempt > 7) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < suppressDetailUntilMs || now < reenterCooldownUntilMs) return
+
+        val root = rootInActiveWindow
+        val rootPkg = root?.packageName?.toString()
+        // If our own ColorOS 17 screen or native MyDevices already opened (e.g. via Xposed), stop immediately.
+        if (rootPkg == packageName || rootPkg == "com.heytap.mydevices") {
+            pendingClickedAirPodsMac = null
+            return
+        }
+        if (root == null || rootPkg !in BLUETOOTH_SETTINGS_PACKAGES) {
+            scheduleDetailAttempt(attempt + 1, className)
+            return
+        }
+
+        val texts = mutableListOf<String>()
+        collectNodeTexts(root, texts, depth = 0)
+        if (texts.isEmpty()) {
+            scheduleDetailAttempt(attempt + 1, className)
+            return
+        }
+
+        val joinedLower = texts.joinToString("\n").lowercase(java.util.Locale.ROOT)
+        val pendingMac = pendingClickedAirPodsMac?.takeIf { now - pendingClickedAtMs <= 2_500L }
+
+        // Exclude main Bluetooth list pages (which also list the AirPods' name alongside other devices).
+        // If we just tracked an AirPods `(i)` tap, retry briefly in case the outgoing list window
+        // hasn't yielded `rootInActiveWindow` to the incoming detail window yet.
+        if (LIST_SCREEN_EXCLUDE_KEYWORDS.any { joinedLower.contains(it) }) {
+            if (pendingMac != null && attempt < 5) {
+                scheduleDetailAttempt(attempt + 1, className)
+            }
+            return
+        }
+
+        // If user just clicked `(i)` on a known AirPods row, accept as soon as we're off the list screen
+        val looksLikeDetail = DETAIL_SCREEN_KEYWORDS.any { joinedLower.contains(it) } ||
+            className.contains("DeviceProfiles", ignoreCase = true) ||
+            className.contains("DeviceDetail", ignoreCase = true)
+
+        if (!looksLikeDetail && pendingMac == null) {
+            scheduleDetailAttempt(attempt + 1, className)
+            return
+        }
+
+        val matchedMac = matchKnownAirPods(texts) ?: pendingMac
+        if (matchedMac != null) {
+            pendingClickedAirPodsMac = null
+            launchColorOsSettingsForMac(matchedMac, reason = "window=$className,attempt=$attempt")
+            return
+        }
+
+        if (attempt == 7) {
+            Log.d("AccessibilityService", "Bluetooth detail check gave up on $className (texts=${texts.take(8)})")
+        }
+        scheduleDetailAttempt(attempt + 1, className)
+    }
+
+    private fun launchColorOsSettingsForMac(mac: String, reason: String) {
+        lastRedirectedAtMs = android.os.SystemClock.elapsedRealtime()
+        val normalized = mac.uppercase(java.util.Locale.ROOT)
+        Log.i(
+            "AccessibilityService",
+            "Non-Root Bluetooth (i) redirect -> ColorOsAirPodsSettingsActivity ($normalized, $reason)"
+        )
+        val intent = Intent(
+            this,
+            me.kavishdevar.librepods.presentation.activities.ColorOsAirPodsSettingsActivity::class.java
+        ).apply {
+            putExtra("address", normalized)
+            putExtra(
+                me.kavishdevar.librepods.presentation.activities.ColorOsAirPodsSettingsActivity.EXTRA_FROM_A11Y_REDIRECT,
+                true
+            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        runCatching { startActivity(intent) }
+            .onFailure { Log.w("AccessibilityService", "Failed to launch ColorOsAirPodsSettingsActivity", it) }
+    }
+
+    private fun scheduleDetailAttempt(nextAttempt: Int, className: String) {
+        val r = Runnable { checkBluetoothDetailAttempt(nextAttempt, className) }
+        detailRedirectRunnable = r
+        pairingHandler.postDelayed(r, 80L)
+    }
+
+    private fun collectNodeTexts(
+        node: android.view.accessibility.AccessibilityNodeInfo?,
+        out: MutableList<String>,
+        depth: Int
+    ) {
+        if (node == null || depth > 14 || out.size >= 80) return
+        node.text?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+        for (i in 0 until node.childCount) {
+            collectNodeTexts(node.getChild(i), out, depth + 1)
         }
     }
 
@@ -211,6 +781,7 @@ class LibrePodsAccessibilityService: AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        hideVolumeOverlay()
         instance.value = null
         isCameraOpen.value = false
         return super.onUnbind(intent)

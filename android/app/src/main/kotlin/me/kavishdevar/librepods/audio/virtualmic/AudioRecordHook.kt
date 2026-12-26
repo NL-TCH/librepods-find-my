@@ -391,7 +391,8 @@ class AudioRecordHook(private val module: XposedModule) {
 
     private fun isEnabled(): Boolean = try {
         val prefs = module.getRemotePreferences(PREFS_GROUP)
-        !prefs.getBoolean(VoipCapture.CENTRAL, false) &&
+        prefs.getBoolean("vendor_id_hook", false) &&
+            !prefs.getBoolean(VoipCapture.CENTRAL, false) &&
             prefs.getBoolean(VirtualMicPrefs.KEY_ENABLED, false)
     } catch (t: Throwable) {
         false
@@ -433,7 +434,8 @@ class AudioRecordHook(private val module: XposedModule) {
 
     private fun spoofEnabled(): Boolean = try {
         val prefs = module.getRemotePreferences(PREFS_GROUP)
-        !prefs.getBoolean(VoipCapture.CENTRAL, false) &&
+        prefs.getBoolean("vendor_id_hook", false) &&
+            !prefs.getBoolean(VoipCapture.CENTRAL, false) &&
             prefs.getBoolean(VirtualMicPrefs.KEY_ENABLED, false) &&
             prefs.getBoolean(VirtualMicPrefs.KEY_SPOOF_CALL_MODE, false)
     } catch (t: Throwable) {

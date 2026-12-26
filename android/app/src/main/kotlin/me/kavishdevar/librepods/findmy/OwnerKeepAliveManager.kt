@@ -186,6 +186,7 @@ class OwnerKeepAliveManager(context: Context) {
     private var serviceRunning = false
     private var schedulerJob: Job? = null
     private var debugModeObserverJob: Job? = null
+    private var vendorHookObserverJob: Job? = null
     private var connectionTriggerJob: Job? = null
     private var activePingJob: Job? = null
     private var activeLease: CaseGattCoordinator.Lease? = null
@@ -309,17 +310,25 @@ class OwnerKeepAliveManager(context: Context) {
     }
 
     /**
-     * When Debug Mode is OFF, Owner Keep-Alive always runs automatically every 10 minutes
+     * Requires "Act as an Apple device" (`vendor_id_hook`, Root/Xposed) for Owner BLE LTK pings.
+     * When enabled and Debug Mode is OFF, Owner Keep-Alive always runs automatically every 10 minutes
      * (plus reactive Separated recovery). Custom disable/interval controls only apply in Debug Mode.
      */
     private fun effectiveEnabled(): Boolean =
-        if (isDebugModeEnabled()) _state.value.enabled else true
+        me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled &&
+            (if (isDebugModeEnabled()) _state.value.enabled else true)
 
     private fun effectiveIntervalMinutes(): Int =
         if (isDebugModeEnabled()) _state.value.intervalMinutes else OwnerKeepAliveState.DEFAULT_INTERVAL_MINUTES
 
+    private val bleManagerCaseAdvListener =
+        me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.CaseAdvListener { macUpper, _, plaintext ->
+            handler.post { onCaseAdvDecrypted(plaintext, macUpper) }
+        }
+
     fun onServiceStarted() {
         serviceRunning = true
+        me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.addCaseAdvListener(bleManagerCaseAdvListener)
         refreshPrerequisites()
         reschedulePeriodicLoop()
         debugModeObserverJob?.cancel()
@@ -336,13 +345,43 @@ class OwnerKeepAliveManager(context: Context) {
                     }
             }
         }
+        vendorHookObserverJob?.cancel()
+        vendorHookObserverJob = scope.launch {
+            var wasEnabled: Boolean? = null
+            me.kavishdevar.librepods.utils.XposedState.vendorIdHookFlow
+                .collect { enabled ->
+                    val prev = wasEnabled
+                    wasEnabled = enabled
+                    if (!serviceRunning) return@collect
+                    refreshPrerequisites()
+                    if (enabled) {
+                        reschedulePeriodicLoop()
+                        // If re-enabled (or starting with a stale last ping > interval), fire a catch-up ping soon
+                        val lastMs = _state.value.lastPingTimestampMs
+                        val overdue = lastMs <= 0L ||
+                            (System.currentTimeMillis() - lastMs) >= effectiveIntervalMinutes() * 60_000L
+                        if ((prev == false || overdue) && activePingJob?.isActive != true) {
+                            scheduleConnectionEventPing(OwnerPingTrigger.PERIODIC, 2_000L)
+                        }
+                    } else {
+                        schedulerJob?.cancel()
+                        schedulerJob = null
+                        cancelPeriodicAlarm()
+                        abortActivePing("Act as an Apple device disabled")
+                        _state.value = _state.value.copy(nextScheduledPingMs = 0L)
+                    }
+                }
+        }
         appendLog("OwnerKeepAliveManager started (effectiveEnabled=${effectiveEnabled()}, effectiveInterval=${effectiveIntervalMinutes()}m)")
     }
 
     fun onServiceDestroyed() {
         serviceRunning = false
+        me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.removeCaseAdvListener(bleManagerCaseAdvListener)
         debugModeObserverJob?.cancel()
         debugModeObserverJob = null
+        vendorHookObserverJob?.cancel()
+        vendorHookObserverJob = null
         connectionTriggerJob?.cancel()
         connectionTriggerJob = null
         schedulerJob?.cancel()
@@ -841,7 +880,8 @@ class OwnerKeepAliveManager(context: Context) {
         reschedulePeriodicLoop()
 
         if (activePingJob?.isActive == true || CaseGattCoordinator.isUserHighActiveOrPending()) {
-            appendLog("Periodic wakeup skipped – ping/user action already in progress")
+            appendLog("Periodic wakeup busy – scheduling 45s retry")
+            reschedulePeriodicLoop(customWaitMs = 45_000L)
             releasePingWakeLock()
             return
         }
@@ -924,13 +964,16 @@ class OwnerKeepAliveManager(context: Context) {
         val lease = CaseGattCoordinator.acquire(
             owner = "OwnerKeepAlive(${trigger.name})",
             priority = priority,
-            waitTimeoutMs = if (priority == CaseGattCoordinator.Priority.USER_HIGH) 4_000L else 500L,
+            waitTimeoutMs = if (priority == CaseGattCoordinator.Priority.USER_HIGH) 4_000L else 6_000L,
             onPreempt = {
                 handler.post { abortActivePing("Preempted by user action") }
             }
         )
         if (lease == null) {
-            appendLog("Skipping ${trigger.label} ping – Case GATT busy with ${CaseGattCoordinator.currentOwner()}")
+            appendLog("Deferring ${trigger.label} ping – Case GATT busy with ${CaseGattCoordinator.currentOwner()} (retry in 30s)")
+            if (trigger != OwnerPingTrigger.MANUAL && serviceRunning && effectiveEnabled()) {
+                reschedulePeriodicLoop(customWaitMs = 30_000L)
+            }
             return
         }
         activeLease = lease
@@ -1123,7 +1166,11 @@ class OwnerKeepAliveManager(context: Context) {
             teardownGattOnly()
 
             // 4. Brief post-disconnect passive listen for fresh encrypted CaseAdv (0x07/0x06) + Nearby 0x12
-            if (succeeded && !sawGattBatteryDuringPing && !sawCaseAdvDuringPing) {
+            // Skip extra LOW_LATENCY scan if Case battery was already read freshly within the last 90s.
+            val freshBleReadingAgeMs = _state.value.bleCaseBattery?.let {
+                System.currentTimeMillis() - it.timestampMs
+            } ?: Long.MAX_VALUE
+            if (succeeded && !sawGattBatteryDuringPing && !sawCaseAdvDuringPing && freshBleReadingAgeMs > 90_000L) {
                 _state.value = _state.value.copy(phaseMessage = "Reading Case battery broadcast…")
                 listenBrieflyForCaseAdv(
                     table = table,
@@ -2027,6 +2074,7 @@ class OwnerKeepAliveManager(context: Context) {
     }
 
     private fun checkOwnerBridgeArmed(): Boolean {
+        if (!me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled) return false
         val directStage2 = File(STAGE2_FLAG_PATH).exists()
         val directConf = OwnerConfigStore.read()
         if (directStage2 && directConf != null && directConf.enabled) {

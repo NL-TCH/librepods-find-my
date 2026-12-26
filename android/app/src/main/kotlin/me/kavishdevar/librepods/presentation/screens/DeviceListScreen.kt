@@ -162,7 +162,7 @@ fun DeviceListScreen(
                 val deviceMetadata by device.metadata.collectAsState()
 
                 fun ConnectionState.shape() =
-                    if (design.system == DesignSystem.Apple) {
+                    if (design.system == DesignSystem.Apple || design.system == DesignSystem.COUI) {
                         squirclePolygon
                     } else {
                         when (this) {
@@ -175,7 +175,7 @@ fun DeviceListScreen(
                     }
 
                 val connectingShapes = remember {
-                    if (design.system == DesignSystem.Apple) {
+                    if (design.system == DesignSystem.Apple || design.system == DesignSystem.COUI) {
                         listOf(squirclePolygon)
                     } else {
                         listOf(
@@ -415,7 +415,7 @@ fun DeviceListScreen(
                                             size.center - shapePath.getBounds().center
                                         )
 
-                                        val rotation = if (design.system == DesignSystem.Apple) {
+                                        val rotation = if (design.system == DesignSystem.Apple || design.system == DesignSystem.COUI) {
                                             45f
                                         } else {
                                             if (connectionState == ConnectionState.CONNECTING) {

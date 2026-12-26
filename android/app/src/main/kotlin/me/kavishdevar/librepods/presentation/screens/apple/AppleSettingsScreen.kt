@@ -332,7 +332,7 @@ fun AppleSettingsScreen(
                 if (baseCapabilities.contains(BaseCapability.ADAPTIVE_AUDIO)) {
                     item(key = "adaptive_strength") {
                         AnimatedVisibility(
-                            visible = state.controlStates[ControlCommandIdentifier.LISTENING_MODE]?.getOrNull(0)?.toInt() == 4 && design.system == DesignSystem.Material,
+                            visible = state.controlStates[ControlCommandIdentifier.LISTENING_MODE]?.getOrNull(0)?.toInt() == 4 && design.system != DesignSystem.Apple,
                             enter = remember {
                                 fadeIn() + slideInVertically()
                             },
@@ -615,7 +615,7 @@ fun AppleSettingsScreen(
                 )
             }
 
-            if (spec.caseImageRes != null) {
+            if (spec.caseImageRes != null && uiState.vendorIdHook) {
                 item(key = "spacer_case_charging_sounds") { Spacer(modifier = Modifier.height(16.dp)) }
                 item(key = "case_charging_sounds") {
                     CaseChargingSoundsSection()

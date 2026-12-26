@@ -2,14 +2,19 @@ package me.kavishdevar.librepods.presentation.components.common
 
 import android.os.Build
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.res.stringResource
 import me.kavishdevar.librepods.R
+import me.kavishdevar.librepods.core.privileged.PrivilegedShell
 import me.kavishdevar.librepods.presentation.components.primitives.StyledList
 import me.kavishdevar.librepods.presentation.components.primitives.styledListItem
 import me.kavishdevar.librepods.utils.XposedState
 
 @Composable
 fun DeviceInfoCard() {
+    val shizukuStatus by PrivilegedShell.status.collectAsState()
+
     StyledList(title = stringResource(R.string.device_info)) {
         styledListItem(
             contentText = stringResource(R.string.manufacturer),
@@ -32,6 +37,16 @@ fun DeviceInfoCard() {
         styledListItem(
             contentText = stringResource(R.string.version),
             supportingText = "${Build.ID} (${Build.VERSION.SDK_INT_FULL})",
+            enabled = false
+        )
+
+        styledListItem(
+            contentText = "Shizuku",
+            supportingText = when {
+                shizukuStatus.shizukuRunning && shizukuStatus.shizukuAuthorized -> "Active"
+                shizukuStatus.shizukuRunning -> "Permission required"
+                else -> stringResource(R.string.no)
+            },
             enabled = false
         )
 

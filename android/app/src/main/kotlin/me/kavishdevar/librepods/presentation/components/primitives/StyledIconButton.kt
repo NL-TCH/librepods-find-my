@@ -50,6 +50,8 @@ import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -126,6 +128,25 @@ fun StyledIconButton(
                         content()
                     }
                 }
+            }
+        }
+        DesignSystem.COUI -> {
+            val couiColors = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme
+            val bg = when {
+                surfaceColor.isSpecified -> surfaceColor
+                materialButtonStyle == MaterialButtonStyle.Filled -> couiColors.primary
+                materialButtonStyle == MaterialButtonStyle.Tonal -> couiColors.container8
+                else -> Color.Transparent
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = modifier
+                    .size(44.dp)
+                    .clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(bg)
+                    .clickable(enabled = enabled, onClick = onClick)
+            ) {
+                content()
             }
         }
         DesignSystem.Apple -> {

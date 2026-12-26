@@ -114,9 +114,16 @@ import java.util.Locale
  * (`io.github.suqi8.coui.kmp`) for ROMs where MyDevices does not ship the CN AirPods plugin.
  */
 class ColorOsAirPodsSettingsActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_FROM_A11Y_REDIRECT = "from_a11y_redirect"
+    }
+
+    private var fromA11yRedirect: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        fromA11yRedirect = intent.getBooleanExtra(EXTRA_FROM_A11Y_REDIRECT, false)
 
         val requestedMac = intent.getStringExtra("address")?.uppercase()
         val initialSubpage = intent.getStringExtra("subpage")?.takeIf { it.isNotBlank() }
@@ -133,6 +140,21 @@ class ColorOsAirPodsSettingsActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        fromA11yRedirect = intent.getBooleanExtra(EXTRA_FROM_A11Y_REDIRECT, false)
+    }
+
+    override fun finish() {
+        if (fromA11yRedirect) {
+            fromA11yRedirect = false
+            me.kavishdevar.librepods.services.LibrePodsAccessibilityService
+                .notifyColorOsScreenClosed()
+        }
+        super.finish()
+    }
+
     private fun openColorOsSpatialAudio() {
         val spatialIntent = Intent("oplus.intent.action.settings.SPATIAL_AUDIO_MAIN")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -140,9 +162,10 @@ class ColorOsAirPodsSettingsActivity : ComponentActivity() {
 
         Thread {
             val started = runCatching {
-                Runtime.getRuntime()
-                    .exec(arrayOf("su", "-c", "am start -a oplus.intent.action.settings.SPATIAL_AUDIO_MAIN"))
-                    .waitFor() == 0
+                me.kavishdevar.librepods.core.privileged.PrivilegedShell.execArgs(
+                    argv = arrayOf("am", "start", "-a", "oplus.intent.action.settings.SPATIAL_AUDIO_MAIN"),
+                    fallbackOnNonZero = true
+                ).isSuccess
             }.getOrDefault(false)
             if (!started) {
                 runOnUiThread {
@@ -282,6 +305,7 @@ private fun ColorOsAirPodsSettingsScreen(
     val supportsSleepDetection = BaseCapability.SLEEP_DETECTION in caps
     val supportsListeningMode = spec == null || BaseCapability.LISTENING_MODE in caps
 
+    val vendorIdHook by me.kavishdevar.librepods.utils.XposedState.vendorIdHookFlow.collectAsState()
     var volSyncChecked by remember(device?.macAddress) { mutableStateOf(false) }
 
     val activeMac = device?.macAddress?.value ?: requestedMac
@@ -289,12 +313,14 @@ private fun ColorOsAirPodsSettingsScreen(
     var spatialLabel by remember(activeMac) {
         mutableStateOf(readSpatialAudioLabel(context, activeMac, allowRootFallback = false))
     }
-    LaunchedEffect(activeMac, device?.bluetoothDevice, resumeTick) {
+    LaunchedEffect(activeMac, device?.bluetoothDevice, resumeTick, vendorIdHook) {
         spatialLabel = withContext(Dispatchers.IO) {
             readSpatialAudioLabel(context, activeMac, allowRootFallback = true)
         }
-        volSyncChecked = withContext(Dispatchers.IO) {
-            readAbsoluteVolumeOn(device?.bluetoothDevice)
+        if (vendorIdHook) {
+            volSyncChecked = withContext(Dispatchers.IO) {
+                readAbsoluteVolumeOn(device?.bluetoothDevice)
+            }
         }
     }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -304,12 +330,14 @@ private fun ColorOsAirPodsSettingsScreen(
     val caseSoundsState by caseSoundsController.state.collectAsState()
     var didCaseSoundsInitSync by remember { mutableStateOf(false) }
     LaunchedEffect(
+        vendorIdHook,
         caseSoundsState.bluetoothEnabled,
         caseSoundsState.hasPermissions,
         caseSoundsState.hasBeaconKeys,
         caseSoundsState.ownerBridgeArmed
     ) {
-        if (!didCaseSoundsInitSync &&
+        if (vendorIdHook &&
+            !didCaseSoundsInitSync &&
             caseSoundsState.bluetoothEnabled &&
             caseSoundsState.hasPermissions &&
             caseSoundsState.hasBeaconKeys &&
@@ -760,12 +788,14 @@ private fun ColorOsAirPodsSettingsScreen(
                             onClick = { activeSubpage = SUBPAGE_HEARING_PROTECTION }
                         )
                     }
-                    item {
-                        ArrowPreference(
-                            title = loc("Hearing Aid", "Hörhilfe"),
-                            enabled = isConnected,
-                            onClick = { ColorOsFeatureActivity.launch(context, ColorOsFeatureActivity.FEATURE_HEARING_AID, featMac) }
-                        )
+                    if (vendorIdHook) {
+                        item {
+                            ArrowPreference(
+                                title = loc("Hearing Aid", "Hörhilfe"),
+                                enabled = isConnected,
+                                onClick = { ColorOsFeatureActivity.launch(context, ColorOsFeatureActivity.FEATURE_HEARING_AID, featMac) }
+                            )
+                        }
                     }
                 }
             }
@@ -851,7 +881,7 @@ private fun ColorOsAirPodsSettingsScreen(
                             )
                         }
                     }
-                    if (supportsLoudSoundReduction) {
+                    if (supportsLoudSoundReduction && vendorIdHook) {
                         item {
                             SwitchPreference(
                                 title = stringResource(R.string.loud_sound_reduction),
@@ -926,25 +956,27 @@ private fun ColorOsAirPodsSettingsScreen(
                             onClick = { activeSubpage = SUBPAGE_MICROPHONE }
                         )
                     }
-                    item {
-                        SwitchPreference(
-                            title = loc("High quality two way audio", "Hochwertiges Zwei-Wege-Audio"),
-                            summary = loc(
-                                "Uses AirPods AAC-ELD mic instead of low-quality Bluetooth SCO.",
-                                "Nutzt das AirPods AAC-ELD-Mikrofon statt Bluetooth SCO."
-                            ),
-                            checked = hqTwoWayAudio,
-                            enabled = isConnected,
-                            onCheckedChange = { checked ->
-                                hqTwoWayAudio = checked
-                                runCatching {
-                                    val p = me.kavishdevar.librepods.data.xposed.XposedRemotePrefProvider.create()
-                                    p.putBoolean(me.kavishdevar.librepods.audio.virtualmic.VirtualMicPrefs.KEY_ENABLED, checked)
-                                    p.putBoolean(me.kavishdevar.librepods.audio.virtualmic.VirtualMicPrefs.KEY_SPOOF_CALL_MODE, checked)
+                    if (vendorIdHook) {
+                        item {
+                            SwitchPreference(
+                                title = loc("High quality two way audio", "Hochwertiges Zwei-Wege-Audio"),
+                                summary = loc(
+                                    "Uses AirPods AAC-ELD mic instead of low-quality Bluetooth SCO.",
+                                    "Nutzt das AirPods AAC-ELD-Mikrofon statt Bluetooth SCO."
+                                ),
+                                checked = hqTwoWayAudio,
+                                enabled = isConnected,
+                                onCheckedChange = { checked ->
+                                    hqTwoWayAudio = checked
+                                    runCatching {
+                                        val p = me.kavishdevar.librepods.data.xposed.XposedRemotePrefProvider.create()
+                                        p.putBoolean(me.kavishdevar.librepods.audio.virtualmic.VirtualMicPrefs.KEY_ENABLED, checked)
+                                        p.putBoolean(me.kavishdevar.librepods.audio.virtualmic.VirtualMicPrefs.KEY_SPOOF_CALL_MODE, checked)
+                                    }
+                                    me.kavishdevar.librepods.utils.SettingsSavedToast.show(context)
                                 }
-                                me.kavishdevar.librepods.utils.SettingsSavedToast.show(context)
-                            }
-                        )
+                            )
+                        }
                     }
                 }
             }
@@ -993,7 +1025,7 @@ private fun ColorOsAirPodsSettingsScreen(
                             }
                         )
                     }
-                    if (spec == null || spec.caseImageRes != null) {
+                    if (vendorIdHook && (spec == null || spec.caseImageRes != null)) {
                         val casePrereqsOk = caseSoundsState.bluetoothEnabled &&
                             caseSoundsState.hasPermissions &&
                             caseSoundsState.hasBeaconKeys &&
@@ -1043,12 +1075,14 @@ private fun ColorOsAirPodsSettingsScreen(
                             onClick = { activeSubpage = SUBPAGE_ACCESSIBILITY }
                         )
                     }
-                    item {
-                        ArrowPreference(
-                            title = loc("Customize Transparency Mode", "Transparenzmodus anpassen"),
-                            enabled = isConnected,
-                            onClick = { ColorOsFeatureActivity.launch(context, ColorOsFeatureActivity.FEATURE_TRANSPARENCY, featMac) }
-                        )
+                    if (vendorIdHook) {
+                        item {
+                            ArrowPreference(
+                                title = loc("Customize Transparency Mode", "Transparenzmodus anpassen"),
+                                enabled = isConnected,
+                                onClick = { ColorOsFeatureActivity.launch(context, ColorOsFeatureActivity.FEATURE_TRANSPARENCY, featMac) }
+                            )
+                        }
                     }
                     if (supportsLoudSoundReduction || supportsListeningMode) {
                         item {
@@ -1096,23 +1130,25 @@ private fun ColorOsAirPodsSettingsScreen(
                 }
             }
 
-            // 11. Device volume sync
-            item(key = "sec_vol_sync") {
-                CouiCardSection {
-                    item {
-                        SwitchPreference(
-                            title = stringResource(R.string.coloros_vol_sync),
-                            summary = stringResource(R.string.coloros_vol_sync_desc),
-                            checked = volSyncChecked,
-                            enabled = true,
-                            onCheckedChange = { checked ->
-                                volSyncChecked = checked
-                                scope.launch(Dispatchers.IO) {
-                                    writeAbsoluteVolumeOn(device.bluetoothDevice, checked)
+            // 11. Device volume sync (Root / Xposed OplusBluetoothDevice hook required)
+            if (vendorIdHook) {
+                item(key = "sec_vol_sync") {
+                    CouiCardSection {
+                        item {
+                            SwitchPreference(
+                                title = stringResource(R.string.coloros_vol_sync),
+                                summary = stringResource(R.string.coloros_vol_sync_desc),
+                                checked = volSyncChecked,
+                                enabled = true,
+                                onCheckedChange = { checked ->
+                                    volSyncChecked = checked
+                                    scope.launch(Dispatchers.IO) {
+                                        writeAbsoluteVolumeOn(device.bluetoothDevice, checked)
+                                    }
+                                    me.kavishdevar.librepods.utils.SettingsSavedToast.show(context)
                                 }
-                                me.kavishdevar.librepods.utils.SettingsSavedToast.show(context)
-                            }
-                        )
+                            )
+                        }
                     }
                 }
             }
@@ -1185,9 +1221,14 @@ private fun readSpatialAudioLabel(
     }.getOrNull()
     if (inventory.isNullOrBlank() && allowRootFallback) {
         inventory = runCatching {
-            val proc = Runtime.getRuntime()
-                .exec(arrayOf("su", "-c", "settings get secure audio_device_inventory"))
-            proc.inputStream.bufferedReader().readText().trim().takeIf { it.isNotBlank() && it != "null" }
+            val res = me.kavishdevar.librepods.core.privileged.PrivilegedShell.execArgs(
+                arrayOf("settings", "get", "secure", "audio_device_inventory")
+            )
+            if (res.isSuccess) {
+                res.stdout.trim().takeIf { it.isNotBlank() && it != "null" }
+            } else {
+                null
+            }
         }.getOrNull()
     }
     if (!inventory.isNullOrBlank()) {

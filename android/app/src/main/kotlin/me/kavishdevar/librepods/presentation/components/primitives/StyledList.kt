@@ -49,19 +49,41 @@ fun StyledList(
 
     val design = LocalDesign.current
     val m3eEnabled = design.system == DesignSystem.Material
+    val isCoui = design.system == DesignSystem.COUI
+    val cardCorner = when {
+        isCoui -> 20.dp
+        m3eEnabled -> 24.dp
+        else -> 28.dp
+    }
+    val listBg = when {
+        m3eEnabled -> Color.Transparent
+        isCoui -> MaterialTheme.colorScheme.surfaceContainerHigh
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val outerBg = if (surfaceColor.isSpecified) {
+        surfaceColor
+    } else if (design.colorStyle == ColorStyle.Custom) {
+        MaterialTheme.colorScheme.surface
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
 
     Column {
         title?.let {
             Box(
                 modifier = Modifier
-                    .background(if (surfaceColor.isSpecified) surfaceColor else if (design.colorStyle == ColorStyle.Custom) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainer)
+                    .background(outerBg)
                     .padding(horizontal = 16.dp)
-                    .padding(top = 4.dp, bottom = if (m3eEnabled) 12.dp else 4.dp)
+                    .padding(top = if (isCoui) 6.dp else 4.dp, bottom = if (m3eEnabled) 12.dp else if (isCoui) 8.dp else 4.dp)
             ) {
                 Text(
                     text = it,
-                    color = if (m3eEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.sectionHeader,
-                    style = MaterialTheme.typography.labelMediumEmphasized
+                    color = when {
+                        m3eEnabled -> MaterialTheme.colorScheme.primary
+                        isCoui -> io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelSecondary
+                        else -> MaterialTheme.colorScheme.sectionHeader
+                    },
+                    style = if (isCoui) io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyS else MaterialTheme.typography.labelMediumEmphasized
                 )
             }
         }
@@ -71,10 +93,10 @@ fun StyledList(
                 .fillMaxWidth()
                 .animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec())
                 .background(
-                    color = if (m3eEnabled) Color.Transparent else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(if (m3eEnabled) 24.dp else 28.dp)
+                    color = listBg,
+                    shape = RoundedCornerShape(cardCorner)
                 )
-                .clip(RoundedCornerShape(if (m3eEnabled) 24.dp else 28.dp))
+                .clip(RoundedCornerShape(cardCorner))
                 .then(if (scrollEnabled) Modifier.verticalScroll(scrollState) else Modifier)
         ) {
             if (m3eEnabled && description != null) {
@@ -89,18 +111,18 @@ fun StyledList(
             scope.items.forEachIndexed { index, item ->
                 item(index, scope.items.size)
             }
-            Spacer(modifier = Modifier.height(if(m3eEnabled) 4.dp else 0.dp))
+            Spacer(modifier = Modifier.height(if (m3eEnabled) 4.dp else 0.dp))
         }
         if (!m3eEnabled && description != null) {
             Box(
                 modifier = Modifier
-                    .background(if (surfaceColor.isSpecified) surfaceColor else if (design.colorStyle == ColorStyle.Custom) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainer)
+                    .background(outerBg)
                     .padding(vertical = 8.dp, horizontal = 16.dp)
             ) {
                 Text(
                     text = description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onBackground.copy(0.6f),
+                    style = if (isCoui) io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyXS else MaterialTheme.typography.bodySmall,
+                    color = if (isCoui) io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelSecondary else MaterialTheme.colorScheme.onBackground.copy(0.6f),
                 )
             }
         }

@@ -139,6 +139,31 @@ fun StyledButton(
                 }
             }
         }
+        DesignSystem.COUI -> {
+            val couiColors = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme
+            val containerColor = when {
+                surfaceColor.isSpecified -> surfaceColor
+                materialButtonStyle == MaterialButtonStyle.Filled -> couiColors.primary
+                materialButtonStyle == MaterialButtonStyle.Normal -> Color.Transparent
+                else -> couiColors.container8
+            }
+            val contentColor = when {
+                surfaceColor.isSpecified && surfaceColor == MaterialTheme.colorScheme.primary -> couiColors.onPrimary
+                materialButtonStyle == MaterialButtonStyle.Filled -> couiColors.onPrimary
+                materialButtonStyle == MaterialButtonStyle.Normal -> couiColors.primary
+                else -> couiColors.labelPrimary
+            }
+            io.github.suqi8.coui.kmp.basic.Button(
+                modifier = modifier.height(48.dp),
+                onClick = onClick,
+                enabled = enabled,
+                colors = io.github.suqi8.coui.kmp.basic.ButtonDefaults.buttonColors(
+                    color = containerColor,
+                    contentColor = contentColor
+                ),
+                content = content
+            )
+        }
         DesignSystem.Apple -> {
             val defaultButtonColor = MaterialTheme.colorScheme.surfaceContainerHigh
             val isInteractive = enabled && isInteractive

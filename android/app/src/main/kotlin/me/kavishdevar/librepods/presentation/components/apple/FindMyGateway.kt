@@ -30,8 +30,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -45,12 +47,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import me.kavishdevar.librepods.debug.FindMyKeyVault
+import me.kavishdevar.librepods.findmy.NearbyTargetKind
+import me.kavishdevar.librepods.presentation.components.primitives.MaterialButtonStyle
+import me.kavishdevar.librepods.presentation.components.primitives.StyledButton
 import me.kavishdevar.librepods.presentation.components.primitives.StyledIconButton
 import me.kavishdevar.librepods.presentation.icons.LocalIcons
 
 /**
  * Entry point for Find My in the normal LibrePods app.
- * Shows the Find My map when BeaconStore keys are stored, or the iCloud Sign-In flow otherwise.
+ * Shows the Find My map when BeaconStore keys are stored, or the iCloud Sign-In flow otherwise
+ * (with direct access to local Bluetooth Nearby RSSI Finding without iCloud).
  */
 @Composable
 fun FindMyGateway(
@@ -62,6 +68,7 @@ fun FindMyGateway(
 
     var hasKeys by remember { mutableStateOf(keys.exists()) }
     var focusTarget by remember(initialFocus) { mutableStateOf(initialFocus) }
+    var openNearbyWithoutIcloud by remember { mutableStateOf(false) }
 
     if (hasKeys || focusTarget != null) {
         FindMyMapScreen(
@@ -71,6 +78,14 @@ fun FindMyGateway(
                 hasKeys = false
             },
             initialFocus = focusTarget
+        )
+        return
+    }
+
+    if (openNearbyWithoutIcloud) {
+        FindMyNearbyScreen(
+            initialTarget = NearbyTargetKind.CASE,
+            onClose = { openNearbyWithoutIcloud = false }
         )
         return
     }
@@ -106,12 +121,45 @@ fun FindMyGateway(
             )
         }
 
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Find Nearby without iCloud",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    Text(
+                        text = "Locate your earbuds and open Charging Case using local Bluetooth signal strength (RSSI) and play Bud sounds without signing in to iCloud.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                    )
+                    StyledButton(
+                        onClick = { openNearbyWithoutIcloud = true },
+                        backdrop = backdrop,
+                        materialButtonStyle = MaterialButtonStyle.Filled
+                    ) {
+                        Text("Open Find Nearby")
+                    }
+                }
+            }
+
             FindMyLoginCard(
                 backdrop = backdrop,
                 onKeysRecovered = { hasKeys = true }

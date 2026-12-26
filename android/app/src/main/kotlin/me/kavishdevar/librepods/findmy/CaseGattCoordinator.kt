@@ -41,6 +41,8 @@ import kotlinx.coroutines.sync.withLock
 object CaseGattCoordinator {
     private const val TAG = "CaseGattCoordinator"
     const val POST_CLOSE_COOLDOWN_MS = 380L
+    /** Safety ceiling: no single Case GATT operation legitimately holds the lease longer than 35 s. */
+    private const val MAX_LEASE_AGE_MS = 35_000L
 
     enum class Priority {
         BACKGROUND,
@@ -50,7 +52,8 @@ object CaseGattCoordinator {
     data class Lease(
         val owner: String,
         val priority: Priority,
-        internal val token: Long
+        internal val token: Long,
+        internal val acquiredAtElapsedMs: Long = SystemClock.elapsedRealtime()
     )
 
     private val mutex = Mutex()
@@ -69,7 +72,11 @@ object CaseGattCoordinator {
     private var pendingUserHighCount: Int = 0
 
     fun isUserHighActiveOrPending(): Boolean {
-        return pendingUserHighCount > 0 || activeLease?.priority == Priority.USER_HIGH
+        val cur = activeLease
+        if (cur != null && (SystemClock.elapsedRealtime() - cur.acquiredAtElapsedMs) > MAX_LEASE_AGE_MS) {
+            return pendingUserHighCount > 0
+        }
+        return pendingUserHighCount > 0 || cur?.priority == Priority.USER_HIGH
     }
 
     fun currentOwner(): String? = activeLease?.owner
@@ -77,8 +84,10 @@ object CaseGattCoordinator {
     /**
      * Requests exclusive ownership of the Charging Case BLE GATT slot.
      *
-     * - For [Priority.BACKGROUND]: returns `null` immediately if any `USER_HIGH` session
-     *   is active/pending or another session already holds the lease.
+     * - Automatically reclaims any stale lease older than [MAX_LEASE_AGE_MS] so a dropped
+     *   callback or cancelled coroutine can never deadlock background Owner pings.
+     * - For [Priority.BACKGROUND]: waits up to [waitTimeoutMs] if a short-lived session
+     *   (e.g. warm charging-sounds link) is finishing, then yields if still busy.
      * - For [Priority.USER_HIGH]: preempts any active [Priority.BACKGROUND] session via its
      *   [onPreempt] callback, waits up to [waitTimeoutMs] for release, and enforces the
      *   Bluetooth post-close cooldown before returning a [Lease].
@@ -98,15 +107,27 @@ object CaseGattCoordinator {
                 var preemptFn: (() -> Unit)? = null
                 var waitCooldownMs = 0L
                 val granted = mutex.withLock {
-                    val cur = activeLease
+                    val nowEl = SystemClock.elapsedRealtime()
+                    var cur = activeLease
+                    if (cur != null && (nowEl - cur.acquiredAtElapsedMs) > MAX_LEASE_AGE_MS) {
+                        Log.w(
+                            TAG,
+                            "Reclaiming stale Case GATT lease held by ${cur.owner} " +
+                                "for ${(nowEl - cur.acquiredAtElapsedMs) / 1000}s"
+                        )
+                        activeLease = null
+                        activeAbortCallback = null
+                        lastReleaseElapsedMs = nowEl
+                        cur = null
+                    }
                     when {
                         cur == null -> {
-                            val sinceRelease = SystemClock.elapsedRealtime() - lastReleaseElapsedMs
+                            val sinceRelease = nowEl - lastReleaseElapsedMs
                             if (lastReleaseElapsedMs > 0L && sinceRelease < POST_CLOSE_COOLDOWN_MS) {
                                 waitCooldownMs = POST_CLOSE_COOLDOWN_MS - sinceRelease
                                 null
                             } else {
-                                val lease = Lease(owner, priority, nextToken++)
+                                val lease = Lease(owner, priority, nextToken++, nowEl)
                                 activeLease = lease
                                 activeAbortCallback = onPreempt
                                 Log.d(TAG, "Lease GRANTED to $owner ($priority, token=${lease.token})")
@@ -114,8 +135,9 @@ object CaseGattCoordinator {
                             }
                         }
                         priority == Priority.BACKGROUND -> {
-                            Log.d(TAG, "Background lease skipped for $owner (busy with ${cur.owner})")
-                            return null
+                            // Wait briefly up to waitTimeoutMs instead of failing immediately
+                            // if a short warm link (e.g. CaseChargingSoundsController) is about to close.
+                            null
                         }
                         cur.priority == Priority.BACKGROUND -> {
                             preemptFn = activeAbortCallback
@@ -124,7 +146,7 @@ object CaseGattCoordinator {
                         }
                         cur.owner == owner -> {
                             // Same high-priority owner re-entering (e.g., new toggle superseding old)
-                            val lease = Lease(owner, priority, nextToken++)
+                            val lease = Lease(owner, priority, nextToken++, nowEl)
                             activeLease = lease
                             activeAbortCallback = onPreempt
                             Log.d(TAG, "Lease RENEWED for $owner (token=${lease.token})")
@@ -143,7 +165,7 @@ object CaseGattCoordinator {
                             val prev = activeLease
                             if (prev?.priority == Priority.BACKGROUND) {
                                 Log.w(TAG, "Force-claiming stalled background lease ${prev.owner} for $owner")
-                                val lease = Lease(owner, priority, nextToken++)
+                                val lease = Lease(owner, priority, nextToken++, SystemClock.elapsedRealtime())
                                 activeLease = lease
                                 activeAbortCallback = onPreempt
                                 lease
@@ -153,6 +175,7 @@ object CaseGattCoordinator {
                             }
                         }
                     }
+                    Log.d(TAG, "Background lease timed out for $owner (still busy with ${activeLease?.owner})")
                     return null
                 }
                 delay(waitCooldownMs.coerceIn(60L, 250L).coerceAtMost(remaining))

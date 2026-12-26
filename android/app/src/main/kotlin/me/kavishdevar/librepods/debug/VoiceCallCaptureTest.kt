@@ -8,8 +8,7 @@ import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import me.kavishdevar.librepods.core.privileged.ShizukuHeadTracker
-import rikka.shizuku.Shizuku
+import me.kavishdevar.librepods.core.privileged.PrivilegedShell
 import kotlin.math.sqrt
 
 private const val TAG = "VoiceCallCaptureTest"
@@ -31,37 +30,9 @@ object VoiceCallCaptureTest {
 
     private fun grantPermissions(context: Context) {
         try {
-            if (ShizukuHeadTracker.isRootAvailable()) {
-                val cmd1 = "pm grant ${context.packageName} android.permission.CAPTURE_AUDIO_OUTPUT"
-                Runtime.getRuntime().exec(arrayOf("su", "-c", cmd1)).waitFor()
-                val cmd2 = "pm grant ${context.packageName} android.permission.RECORD_AUDIO"
-                Runtime.getRuntime().exec(arrayOf("su", "-c", cmd2)).waitFor()
-            } else if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                try {
-                    val newProcMethod = Shizuku::class.java.getDeclaredMethod(
-                        "newProcess",
-                        Array<String>::class.java,
-                        Array<String>::class.java,
-                        String::class.java
-                    )
-                    newProcMethod.isAccessible = true
-                    val p1 = newProcMethod.invoke(
-                        null,
-                        arrayOf("pm", "grant", context.packageName, "android.permission.CAPTURE_AUDIO_OUTPUT"),
-                        null,
-                        null
-                    ) as? Process
-                    p1?.waitFor()
-
-                    val p2 = newProcMethod.invoke(
-                        null,
-                        arrayOf("pm", "grant", context.packageName, "android.permission.RECORD_AUDIO"),
-                        null,
-                        null
-                    ) as? Process
-                    p2?.waitFor()
-                } catch (_: Exception) {}
-            }
+            // Shizuku first, Root only as fallback
+            PrivilegedShell.grantPermission(context, "android.permission.CAPTURE_AUDIO_OUTPUT")
+            PrivilegedShell.grantPermission(context, android.Manifest.permission.RECORD_AUDIO)
         } catch (t: Throwable) {
             Log.w(TAG, "Grant permissions failed: ${t.message}")
         }

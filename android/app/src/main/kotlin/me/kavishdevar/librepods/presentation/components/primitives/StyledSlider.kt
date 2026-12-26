@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
@@ -374,6 +375,103 @@ fun StyledSlider(
                 if (index + 1 != count) {
                     Spacer(
                         modifier = Modifier.height(2.dp)
+                    )
+                }
+            }
+        }
+
+        DesignSystem.COUI -> {
+            val couiColors = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme
+            val cardShape = when {
+                independent || count == 1 -> RoundedCornerShape(20.dp)
+                index == 0 -> RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 0.dp, bottomEnd = 0.dp)
+                index == count - 1 -> RoundedCornerShape(topStart = 0.dp, topEnd = 0.dp, bottomStart = 20.dp, bottomEnd = 20.dp)
+                else -> RoundedCornerShape(0.dp)
+            }
+            Column {
+                label?.let {
+                    Text(
+                        text = it,
+                        color = couiColors.labelSecondary,
+                        style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyS,
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp)
+                            .padding(top = 6.dp, bottom = 8.dp)
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, cardShape)
+                        .padding(horizontal = 18.dp, vertical = 14.dp)
+                ) {
+                    description?.let {
+                        Text(
+                            text = it,
+                            style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM,
+                            color = couiColors.labelPrimary
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    if (startLabel != null || endLabel != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = startLabel.orEmpty(),
+                                style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyXS,
+                                color = couiColors.labelSecondary
+                            )
+                            Text(
+                                text = endLabel.orEmpty(),
+                                style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyXS,
+                                color = couiColors.labelSecondary
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        startImageVector?.let {
+                            Icon(
+                                imageVector = it,
+                                contentDescription = null,
+                                tint = couiColors.labelSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                        }
+                        io.github.suqi8.coui.kmp.basic.Slider(
+                            value = value,
+                            onValueChange = { newValue ->
+                                val snapped = if (snapPoints.isNotEmpty()) {
+                                    snapIfClose(newValue, snapPoints, snapThreshold)
+                                } else newValue
+                                onValueChange(snapped)
+                            },
+                            valueRange = valueRange,
+                            enabled = enabled,
+                            modifier = Modifier.weight(1f)
+                        )
+                        endImageVector?.let {
+                            Spacer(Modifier.width(12.dp))
+                            Icon(
+                                imageVector = it,
+                                contentDescription = null,
+                                tint = couiColors.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+                if (!independent && index + 1 != count) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = couiColors.divider,
+                        modifier = Modifier.padding(horizontal = 18.dp)
                     )
                 }
             }

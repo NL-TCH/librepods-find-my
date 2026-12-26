@@ -214,6 +214,14 @@ fun StyledListItem(
                             )
                         }
 
+                        DesignSystem.COUI -> {
+                            Text(
+                                text = contentText,
+                                style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM,
+                                color = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelPrimary
+                            )
+                        }
+
                         DesignSystem.Material -> {
                             Text(
                                 text = contentText,
@@ -303,6 +311,14 @@ fun StyledListItem(
                                 text = contentText,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+
+                        DesignSystem.COUI -> {
+                            Text(
+                                text = contentText,
+                                style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM,
+                                color = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelPrimary
                             )
                         }
 
@@ -398,6 +414,14 @@ fun StyledListItem(
                             )
                         }
 
+                        DesignSystem.COUI -> {
+                            Text(
+                                text = contentText,
+                                style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM,
+                                color = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelPrimary
+                            )
+                        }
+
                         DesignSystem.Material -> {
                             Text(
                                 text = contentText,
@@ -406,7 +430,7 @@ fun StyledListItem(
                         }
                     }
                 },
-                supportingContent = if (supportingText != null && (design.system == DesignSystem.Material || orientation == StyledListItemOrientation.Horizontal)) {
+                supportingContent = if (supportingText != null && (design.system != DesignSystem.Apple || orientation == StyledListItemOrientation.Horizontal)) {
                     @Composable {
                         Text(
                             text = supportingText,
@@ -480,6 +504,14 @@ fun StyledListScope.styledListItem(
                             text = contentText,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    DesignSystem.COUI -> {
+                        Text(
+                            text = contentText,
+                            style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM,
+                            color = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelPrimary
                         )
                     }
 
@@ -592,6 +624,14 @@ fun StyledListScope.styledListItem(
                         )
                     }
 
+                    DesignSystem.COUI -> {
+                        Text(
+                            text = contentText,
+                            style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM,
+                            color = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelPrimary
+                        )
+                    }
+
                     DesignSystem.Material -> {
                         Text(
                             text = contentText,
@@ -653,6 +693,14 @@ fun StyledListScope.styledListItem(
                             text = contentText,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    DesignSystem.COUI -> {
+                        Text(
+                            text = contentText,
+                            style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM,
+                            color = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelPrimary
                         )
                     }
 
@@ -729,12 +777,14 @@ private fun StyledListItemContent(
     val scope = rememberCoroutineScope()
 
     when (design.system) {
-        DesignSystem.Apple -> {
+        DesignSystem.Apple, DesignSystem.COUI -> {
+            val isCoui = design.system == DesignSystem.COUI
+            val itemCorner = if (isCoui) 20.dp else 28.dp
             val surfaceColor = colors.containerColor
             val pressedColor = MaterialTheme.colorScheme.surfaceContainerLow
 
             var backgroundColor by remember(surfaceColor) { mutableStateOf(surfaceColor) }
-            val animatedBackgroundColor by animateColorAsState(targetValue = backgroundColor, animationSpec = tween(durationMillis = 500))
+            val animatedBackgroundColor by animateColorAsState(targetValue = backgroundColor, animationSpec = tween(durationMillis = if (isCoui) 220 else 500))
 
             val trailingContentDefault: @Composable () -> Unit = {
                 if (trailingContent == null) {
@@ -757,7 +807,7 @@ private fun StyledListItemContent(
                                 modifier = Modifier.padding(start = if (supportingContent != null) 6.dp else 0.dp)
                             )
                         } else {
-                            val color = MaterialTheme.colorScheme.onSurface.copy(0.7f)
+                            val color = MaterialTheme.colorScheme.onSurface.copy(if (isCoui) 0.45f else 0.7f)
 
                             val richText = richText(
                                 source = "\\icon{ChevronRight,#${String.format("%08X", color.toArgb())}}",
@@ -784,13 +834,13 @@ private fun StyledListItemContent(
                         animatedBackgroundColor,
                         when {
                             (index == 0 && count == 1) -> {
-                                RoundedCornerShape(28.dp)
+                                RoundedCornerShape(itemCorner)
                             }
 
                             (index == 0) -> {
                                 RoundedCornerShape(
-                                    topStart = 28.dp,
-                                    topEnd = 28.dp,
+                                    topStart = itemCorner,
+                                    topEnd = itemCorner,
                                     bottomStart = 0.dp,
                                     bottomEnd = 0.dp
                                 )
@@ -800,8 +850,8 @@ private fun StyledListItemContent(
                                 RoundedCornerShape(
                                     topStart = 0.dp,
                                     topEnd = 0.dp,
-                                    bottomStart = 28.dp,
-                                    bottomEnd = 28.dp
+                                    bottomStart = itemCorner,
+                                    bottomEnd = itemCorner
                                 )
                             }
 
@@ -885,11 +935,14 @@ private fun StyledListItemContent(
                         trailingContentDefault()
                     }
                 }
-                if (index+1 != count) {
+                if (index + 1 != count) {
                     HorizontalDivider(
-                        thickness = 1.dp,
-                        color = Color(0x40888888),
-                        modifier = Modifier.padding(start = leadingContentWidth.value, end = trailingContentWidth.value)
+                        thickness = if (isCoui) 0.5.dp else 1.dp,
+                        color = if (isCoui) io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.divider else Color(0x40888888),
+                        modifier = Modifier.padding(
+                            start = if (isCoui) leadingContentWidth.value.coerceAtLeast(18.dp) else leadingContentWidth.value,
+                            end = if (isCoui) trailingContentWidth.value.coerceAtLeast(18.dp) else trailingContentWidth.value
+                        )
                     )
                 }
             }

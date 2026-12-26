@@ -136,6 +136,16 @@ fun AppAppearanceSettingsScreen(
                         onIconStyleChanged(IconStyle.Material)
                     },
                 )
+
+                styledListItem(
+                    contentText = stringResource(R.string.coui),
+                    selected = designSystem == DesignSystem.COUI,
+                    onClick = {
+                        onDesignSystemChanged(DesignSystem.COUI)
+                        onFontSettingsChanged(fontSettings.copy(fontFamilyOption = FontFamilyOption.SystemDefault))
+                        onIconStyleChanged(IconStyle.Material)
+                    },
+                )
             }
 
             StyledList(title = stringResource(R.string.icons)) {

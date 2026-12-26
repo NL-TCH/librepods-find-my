@@ -34,11 +34,13 @@ internal object ColorOsBluetooth {
             FEAT_SPEAK_TO_CHAT or FEAT_WEAR_DETECT or FEAT_ONE_POD_NC
 
     private val installed = mutableSetOf<Method>()
+    @Volatile private var mainPrefs: SharedPreferences? = null
 
     @Synchronized
     fun install(module: XposedModule, loader: ClassLoader) {
         runCatching {
             val prefs = module.getRemotePreferences(PREFS)
+            mainPrefs = module.getRemotePreferences("me.kavishdevar.librepods")
             installSystemBatteryLevel(module, loader, prefs)
             if (attach(module, loader, prefs)) return
             resolveFromCache(module, loader, prefs)
@@ -297,7 +299,10 @@ internal object ColorOsBluetooth {
     }
 
     private fun isEnabled(prefs: SharedPreferences): Boolean =
-        runCatching { prefs.getBoolean(COLOROS_ENABLED, true) }.getOrDefault(true)
+        runCatching {
+            (mainPrefs?.getBoolean("vendor_id_hook", false) == true) &&
+                prefs.getBoolean(COLOROS_ENABLED, true)
+        }.getOrDefault(false)
 
     private fun state(
         prefs: SharedPreferences,

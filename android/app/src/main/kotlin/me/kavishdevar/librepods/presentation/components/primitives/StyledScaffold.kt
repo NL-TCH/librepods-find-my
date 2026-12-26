@@ -423,5 +423,47 @@ fun StyledScaffold(
                 }
             }
         }
+        DesignSystem.COUI -> {
+            val couiColors = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme
+            val bgColor = if (design.colorStyle == ColorStyle.Custom || design.colorStyle == ColorStyle.Wallpaper) {
+                MaterialTheme.colorScheme.surface
+            } else {
+                couiColors.backgroundWithCard
+            }
+            val backdrop = me.kavishdevar.librepods.presentation.activities.rememberPageBackdrop()
+            val scrollBehavior = io.github.suqi8.coui.kmp.basic.COUIScrollBehavior()
+            Scaffold(
+                containerColor = bgColor,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                topBar = {
+                    me.kavishdevar.librepods.presentation.activities.CouiPageTopBar(
+                        title = title,
+                        scrollBehavior = scrollBehavior,
+                        backdrop = backdrop,
+                        onBack = navigateBack,
+                        style = me.kavishdevar.librepods.presentation.activities.CouiTopBarStyle.Small,
+                        actions = {
+                            actionButtons.forEach { actionButton ->
+                                actionButton(HazeInput.Sources(hazeState))
+                            }
+                        }
+                    )
+                }
+            ) { paddingValues ->
+                val topPadding = paddingValues.calculateTopPadding()
+                val bottomPadding = paddingValues.calculateBottomPadding()
+                val startPadding = paddingValues.calculateStartPadding(LocalLayoutDirection.current)
+                val endPadding = paddingValues.calculateEndPadding(LocalLayoutDirection.current)
+
+                Box(
+                    modifier = modifier
+                        .fillMaxSize()
+                        .padding(start = startPadding, end = endPadding)
+                        .hazeSource(hazeState)
+                ) {
+                    content(topPadding + 8.dp, bottomPadding)
+                }
+            }
+        }
     }
 }

@@ -33,32 +33,56 @@ internal const val PRO_3_ADDRESSES = "pro_3_addresses"
 object ColorOsIntegrationPrefs {
     private const val LOCAL_PREFS = "librepods_coloros_ui"
     private const val KEY_ENABLED = "enabled"
-    private val _enabled = kotlinx.coroutines.flow.MutableStateFlow<Boolean?>(null)
+    private val _rawEnabled = kotlinx.coroutines.flow.MutableStateFlow<Boolean?>(null)
 
-    fun isEnabled(context: android.content.Context): Boolean {
-        _enabled.value?.let { return it }
+    fun isRawEnabled(context: android.content.Context): Boolean {
+        _rawEnabled.value?.let { return it }
         val stored = context.applicationContext
             .getSharedPreferences(LOCAL_PREFS, android.content.Context.MODE_PRIVATE)
             .getBoolean(KEY_ENABLED, true)
-        _enabled.value = stored
+        _rawEnabled.value = stored
         return stored
     }
 
-    fun enabledFlow(context: android.content.Context): kotlinx.coroutines.flow.StateFlow<Boolean> {
-        val current = isEnabled(context)
-        return object : kotlinx.coroutines.flow.StateFlow<Boolean> by kotlinx.coroutines.flow.MutableStateFlow(current) {}.let {
-            // Mirror _enabled cleanly via backing flow
-            backingFlow(context)
-        }
+    /**
+     * ColorOS 17 UI / Bottom Popup / Accessibility `(i)` redirect state.
+     * Works **without Root** using our rebuilt COUI 17 screen and overlay!
+     */
+    fun isEnabled(context: android.content.Context): Boolean = isRawEnabled(context)
+
+    /**
+     * Native Xposed/Root ColorOS system hooks (Fluid Cloud, SystemUI, MyDevices, WirelessSettings,
+     * Bluetooth hooks, Hide Launcher Icon): strictly requires "Act as an Apple device" (`vendor_id_hook`).
+     */
+    fun isNativeHooksEnabled(context: android.content.Context): Boolean {
+        return me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled &&
+            isRawEnabled(context)
     }
 
-    private var _publicFlow: kotlinx.coroutines.flow.MutableStateFlow<Boolean>? = null
+    fun enabledFlow(context: android.content.Context): kotlinx.coroutines.flow.StateFlow<Boolean> {
+        return backingUiFlow(context)
+    }
 
-    private fun backingFlow(context: android.content.Context): kotlinx.coroutines.flow.StateFlow<Boolean> {
-        val existing = _publicFlow
+    fun nativeHooksEnabledFlow(context: android.content.Context): kotlinx.coroutines.flow.StateFlow<Boolean> {
+        return backingNativeFlow(context)
+    }
+
+    private var _uiFlow: kotlinx.coroutines.flow.MutableStateFlow<Boolean>? = null
+    private var _nativeFlow: kotlinx.coroutines.flow.MutableStateFlow<Boolean>? = null
+
+    private fun backingUiFlow(context: android.content.Context): kotlinx.coroutines.flow.StateFlow<Boolean> {
+        val existing = _uiFlow
         if (existing != null) return existing
         val created = kotlinx.coroutines.flow.MutableStateFlow(isEnabled(context))
-        _publicFlow = created
+        _uiFlow = created
+        return created
+    }
+
+    private fun backingNativeFlow(context: android.content.Context): kotlinx.coroutines.flow.StateFlow<Boolean> {
+        val existing = _nativeFlow
+        if (existing != null) return existing
+        val created = kotlinx.coroutines.flow.MutableStateFlow(isNativeHooksEnabled(context))
+        _nativeFlow = created
         return created
     }
 
@@ -68,13 +92,64 @@ object ColorOsIntegrationPrefs {
             .edit()
             .putBoolean(KEY_ENABLED, enabled)
             .apply()
-        _enabled.value = enabled
-        _publicFlow?.value = enabled
+        _rawEnabled.value = enabled
+        _uiFlow?.value = enabled
+        val effectiveNative = enabled && me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled
+        _nativeFlow?.value = effectiveNative
+        syncColorOsRemotePrefs(
+            context,
+            effectiveNative,
+            isHideLauncherIcon(context) && me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled
+        )
+        Log.i(TAG, "ColorOS UI set to $enabled (nativeHooks=$effectiveNative)")
+    }
+
+    /**
+     * Called when the "Act as an Apple device" (`vendor_id_hook`) toggle changes or Xposed binds.
+     * Preserves the user's ColorOS UI preference (which continues working without Root) while
+     * disabling/restoring strictly-Root Xposed hooks and LauncherAlias.
+     */
+    fun onVendorIdHookChanged(context: android.content.Context, vendorIdHookEnabled: Boolean) {
+        val rawColorOs = isRawEnabled(context)
+        val rawHideIcon = isHideLauncherIcon(context)
+        val effectiveNative = rawColorOs && vendorIdHookEnabled
+        val effectiveHideIcon = rawHideIcon && vendorIdHookEnabled
+        _uiFlow?.value = rawColorOs
+        _nativeFlow?.value = effectiveNative
+        syncColorOsRemotePrefs(context, effectiveNative, effectiveHideIcon)
+        runCatching {
+            val launcherAlias = android.content.ComponentName(
+                context.packageName,
+                "me.kavishdevar.librepods.presentation.activities.LauncherAlias"
+            )
+            val desiredState = if (effectiveHideIcon) {
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            } else {
+                android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            }
+            if (context.packageManager.getComponentEnabledSetting(launcherAlias) != desiredState) {
+                context.packageManager.setComponentEnabledSetting(
+                    launcherAlias,
+                    desiredState,
+                    android.content.pm.PackageManager.DONT_KILL_APP
+                )
+            }
+        }.onFailure { Log.w(TAG, "Could not sync LauncherAlias state on vendor_id_hook change", it) }
+        Log.i(TAG, "ColorOS synced for vendor_id_hook=$vendorIdHookEnabled (ui=$rawColorOs, nativeHooks=$effectiveNative, hideIcon=$effectiveHideIcon)")
+    }
+
+    private fun syncColorOsRemotePrefs(
+        context: android.content.Context,
+        effectiveEnabled: Boolean,
+        effectiveHideLauncherIcon: Boolean
+    ) {
         runCatching {
             val service = XposedServiceHolder.bindings.value ?: return@runCatching
             val prefs = service.getRemotePreferences(PREFS)
-            val editor = prefs.edit().putBoolean(COLOROS_ENABLED, enabled)
-            if (!enabled) {
+            val editor = prefs.edit()
+                .putBoolean(COLOROS_ENABLED, effectiveEnabled)
+                .putBoolean(HIDE_LAUNCHER_ICON, effectiveHideLauncherIcon)
+            if (!effectiveEnabled) {
                 val closePayload = JSONObject()
                     .put("time", System.currentTimeMillis())
                     .put("action", "close")
@@ -83,7 +158,6 @@ object ColorOsIntegrationPrefs {
             }
             editor.commit()
         }.onFailure { Log.w(TAG, "Could not sync ColorOS toggle to RemotePreferences", it) }
-        Log.i(TAG, "ColorOS integration set to $enabled")
     }
 
     fun isHideLauncherIcon(context: android.content.Context): Boolean {
@@ -98,14 +172,38 @@ object ColorOsIntegrationPrefs {
             .edit()
             .putBoolean(HIDE_LAUNCHER_ICON, hide)
             .apply()
+        val effectiveHide = hide && me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled
         runCatching {
             val service = XposedServiceHolder.bindings.value ?: return@runCatching
             service.getRemotePreferences(PREFS)
                 .edit()
-                .putBoolean(HIDE_LAUNCHER_ICON, hide)
+                .putBoolean(HIDE_LAUNCHER_ICON, effectiveHide)
                 .commit()
         }.onFailure { Log.w(TAG, "Could not sync hide_launcher_icon to RemotePreferences", it) }
-        Log.i(TAG, "Hide launcher icon set to $hide")
+        Log.i(TAG, "Hide launcher icon set to $hide (effective=$effectiveHide)")
+    }
+
+    private const val KEY_LOCAL_KNOWN_AIRPODS = "known_airpods_local"
+
+    fun getLocalKnownAirPods(context: android.content.Context): Set<String> {
+        val raw = context.applicationContext
+            .getSharedPreferences(LOCAL_PREFS, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_LOCAL_KNOWN_AIRPODS, null)
+            .orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return raw.split(',').map { it.trim().uppercase() }.filter { it.isNotBlank() }.toSet()
+    }
+
+    fun mergeLocalKnownAirPods(context: android.content.Context, macs: Collection<String>) {
+        if (macs.isEmpty()) return
+        val existing = getLocalKnownAirPods(context)
+        val merged = existing + macs.map { it.trim().uppercase() }.filter { it.isNotBlank() }
+        if (merged == existing) return
+        context.applicationContext
+            .getSharedPreferences(LOCAL_PREFS, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LOCAL_KNOWN_AIRPODS, merged.sorted().joinToString(","))
+            .apply()
     }
 }
 
@@ -130,6 +228,16 @@ internal fun publishAirPodsAddresses(
         else combine(sources) { entries -> entries.filterNotNull().toMap() }
     }.distinctUntilChanged()
 
+    // Always persist known AirPods MACs locally (works without Root/Xposed) so Non-Root
+    // Accessibility `(i)` redirect works even when AirPods are currently disconnected.
+    scope.launch {
+        known.collect { addresses ->
+            if (addresses.isNotEmpty()) {
+                ColorOsIntegrationPrefs.mergeLocalKnownAirPods(context, addresses.keys)
+            }
+        }
+    }
+
     val live = appleDevices.flatMapLatest { current ->
         val sources = current.map { device ->
             combine(
@@ -146,6 +254,55 @@ internal fun publishAirPodsAddresses(
             states.filterNotNull().firstOrNull { it.isConnected } ?: states.filterNotNull().firstOrNull()
         }
     }.distinctUntilChanged()
+
+    // Non-Root Shizuku Bluetooth battery metadata sync: feeds L/R/Case + Main battery into
+    // Android's official BluetoothDevice untethered headset metadata (keys 6, 10-15, 17-19)
+    // whenever Shizuku is authorized (works completely without Root).
+    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        data class BatterySnap(
+            val mac: String,
+            val left: Int,
+            val leftChg: Boolean,
+            val right: Int,
+            val rightChg: Boolean,
+            val caseBat: Int,
+            val caseChg: Boolean
+        )
+        var lastSynced: BatterySnap? = null
+        combine(
+            live,
+            me.kavishdevar.librepods.core.privileged.PrivilegedShell.status,
+            colorOsForceSyncFlow
+        ) { st: ColorOsPodsState?, privStatus: me.kavishdevar.librepods.core.privileged.PrivilegedShell.Status, _: Long ->
+            Pair(st, privStatus.shizukuRunning && privStatus.shizukuAuthorized)
+        }.collect { (st, shizukuReady) ->
+            if (!shizukuReady || st == null || st.macAddress.isBlank()) return@collect
+            if (st.leftBattery !in 1..100 && st.rightBattery !in 1..100 && st.caseBattery !in 1..100) {
+                return@collect
+            }
+            val snap = BatterySnap(
+                mac = st.macAddress.uppercase(),
+                left = st.leftBattery,
+                leftChg = st.leftCharging,
+                right = st.rightBattery,
+                rightChg = st.rightCharging,
+                caseBat = st.caseBattery,
+                caseChg = st.caseCharging
+            )
+            if (snap == lastSynced) return@collect
+            val ok = me.kavishdevar.librepods.core.privileged.ShizukuHeadTracker.syncAirPodsBatteryMetadata(
+                context = context,
+                macAddress = snap.mac,
+                left = snap.left,
+                leftCharging = snap.leftChg,
+                right = snap.right,
+                rightCharging = snap.rightChg,
+                caseLevel = snap.caseBat,
+                caseCharging = snap.caseChg
+            )
+            if (ok) lastSynced = snap
+        }
+    }
 
     // Observe BLE / persisted Case battery updates from OwnerKeepAliveManager so ColorOS
     // immediately reflects new CaseAdv / GATT / AAP Case readings without waiting for heartbeat.
@@ -175,7 +332,7 @@ internal fun publishAirPodsAddresses(
         known,
         live,
         XposedServiceHolder.bindings,
-        ColorOsIntegrationPrefs.enabledFlow(context),
+        ColorOsIntegrationPrefs.nativeHooksEnabledFlow(context),
         heartbeat,
         colorOsForceSyncFlow
     ) { tuple ->
@@ -252,7 +409,7 @@ internal fun triggerColorOsConnectedCapsule(
     context: android.content.Context,
     device: AppleDevice
 ) {
-    if (!ColorOsIntegrationPrefs.isEnabled(context)) return
+    if (!ColorOsIntegrationPrefs.isNativeHooksEnabled(context)) return
     lastCapsuleTriggerTime = System.currentTimeMillis()
     colorOsForceSyncFlow.value = System.nanoTime()
     Log.i(TAG, "Triggered ColorOS Connected Live Alert for ${device.macAddress.value}")
@@ -502,7 +659,7 @@ internal fun tryShowColorOsNativePopup(
     context: android.content.Context,
     device: AppleDevice
 ): Boolean = runCatching {
-    if (!ColorOsIntegrationPrefs.isEnabled(context)) return@runCatching false
+    if (!ColorOsIntegrationPrefs.isNativeHooksEnabled(context)) return@runCatching false
     if (isDisplayLandscape(context)) {
         Log.i(TAG, "Skipping native ColorOS popup: device is in landscape orientation")
         return@runCatching true

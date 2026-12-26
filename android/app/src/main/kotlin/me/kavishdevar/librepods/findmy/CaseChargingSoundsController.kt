@@ -766,13 +766,19 @@ class CaseChargingSoundsController(context: Context) {
 
         scope.launch {
             if (activeGattLease == null) {
-                activeGattLease = CaseGattCoordinator.acquire(
+                val acquired = CaseGattCoordinator.acquire(
                     owner = "CaseChargingSoundsController",
                     priority = CaseGattCoordinator.Priority.USER_HIGH,
                     waitTimeoutMs = 4_000L
                 )
+                if (token != sessionToken) {
+                    CaseGattCoordinator.releaseImmediate(acquired)
+                    return@launch
+                }
+                activeGattLease = acquired
+            } else if (token != sessionToken) {
+                return@launch
             }
-            if (token != sessionToken) return@launch
             if (activeGattLease == null) {
                 fail(token, "Bluetooth Case channel is busy. Try again in a moment.")
                 return@launch
@@ -781,7 +787,10 @@ class CaseChargingSoundsController(context: Context) {
             val updated = withContext(Dispatchers.IO) {
                 OwnerConfigStore.updateRandomSlot(mac = mac, ltk = cand.ltk, reverse = false)
             }
-            if (token != sessionToken) return@launch
+            if (token != sessionToken) {
+                teardownGattOnly(releaseLease = true)
+                return@launch
+            }
             if (!updated) {
                 fail(token, "Could not stage Owner LTK slot (check root access).")
                 return@launch
@@ -1452,6 +1461,7 @@ class CaseChargingSoundsController(context: Context) {
     }
 
     private fun checkOwnerBridgeArmed(): Boolean {
+        if (!me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled) return false
         val directStage2 = File(STAGE2_FLAG_PATH).exists()
         val directConf = OwnerConfigStore.read()
         if (directStage2 && directConf != null && directConf.enabled) {

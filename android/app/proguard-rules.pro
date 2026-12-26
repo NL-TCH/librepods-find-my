@@ -59,3 +59,8 @@
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn androidx.room.**
 -dontwarn androidx.room3.**
+
+# Shizuku UserService (HeadTrackerUserService) & PrivilegedShell reflection (Shizuku.newProcess)
+-keep class rikka.shizuku.** { *; }
+-keep class me.kavishdevar.librepods.core.privileged.** { *; }
+

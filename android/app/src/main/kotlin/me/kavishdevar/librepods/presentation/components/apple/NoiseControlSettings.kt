@@ -30,6 +30,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -211,6 +213,70 @@ fun NoiseControlSettings(
                                     modifier = Modifier.fillMaxWidth()
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        DesignSystem.COUI -> {
+            val couiColors = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme
+            val options = buildList {
+                if (showOffListeningMode) {
+                    add(Triple(NoiseControlMode.OFF, R.string.off, R.drawable.ic_noise_cancellation))
+                }
+                add(Triple(NoiseControlMode.TRANSPARENCY, R.string.transparency, R.drawable.ic_transparency))
+                add(Triple(NoiseControlMode.ADAPTIVE, R.string.adaptive, R.drawable.ic_adaptive))
+                add(Triple(NoiseControlMode.NOISE_CANCELLATION, R.string.noise_cancellation, R.drawable.ic_noise_cancellation))
+            }
+            val selectedMode = NoiseControlMode.entries[(noiseControlModeValue - 1).coerceIn(0, NoiseControlMode.entries.lastIndex)]
+            Column(modifier = modifier) {
+                if (showLabels) {
+                    Text(
+                        text = stringResource(R.string.listening_mode),
+                        color = couiColors.labelSecondary,
+                        style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyS,
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp)
+                            .padding(top = 6.dp, bottom = 8.dp)
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    options.forEach { (mode, labelRes, iconRes) ->
+                        val isSelected = selectedMode == mode
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (isSelected) couiColors.primary else Color.Transparent)
+                                .clickable { onNoiseControlModeChanged(mode.ordinal + 1) }
+                                .padding(vertical = 10.dp, horizontal = 4.dp)
+                        ) {
+                            Icon(
+                                bitmap = ImageBitmap.imageResource(iconRes),
+                                contentDescription = stringResource(labelRes),
+                                modifier = Modifier.size(28.dp),
+                                tint = if (isSelected) couiColors.onPrimary else couiColors.labelPrimary
+                            )
+                            if (showLabels) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = stringResource(labelRes),
+                                    style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyXS,
+                                    color = if (isSelected) couiColors.onPrimary else couiColors.labelSecondary,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }

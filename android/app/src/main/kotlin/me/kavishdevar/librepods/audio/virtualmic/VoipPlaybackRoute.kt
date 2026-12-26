@@ -91,7 +91,8 @@ internal object VoipPlaybackRoute {
     @Suppress("DEPRECATION")
     private fun eligible(app: Context, module: XposedModule, caller: Caller): Boolean {
         val prefs = module.getRemotePreferences(VirtualMicIpc.TARGET_PACKAGE)
-        if (!prefs.getBoolean(VoipCapture.CENTRAL, false) ||
+        if (!prefs.getBoolean("vendor_id_hook", false) ||
+            !prefs.getBoolean(VoipCapture.CENTRAL, false) ||
             !prefs.getBoolean(VirtualMicPrefs.KEY_ENABLED, false) ||
             !prefs.getBoolean(VirtualMicPrefs.KEY_SPOOF_CALL_MODE, false)) return false
         val phone = app.getSystemService(TelephonyManager::class.java) ?: return false

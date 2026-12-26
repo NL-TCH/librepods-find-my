@@ -248,11 +248,34 @@ fun FindMyNearbyScreen(
             }
 
             if (!state.hasBeaconKeys) {
-                WarningBanner(
-                    title = "No Find My keys imported",
-                    body = "Import Find My keys first to locate your Charging Case and earbuds nearby.",
-                    cardRadius = cardRadius
-                )
+                Surface(
+                    shape = RoundedCornerShape(cardRadius),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Local Bluetooth Mode (No iCloud)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = if (state.hasLocalMagicKeys) {
+                                "Using local Continuity (IRK / ENC_KEY) & connected RSSI fallback. Earbuds, open Charging Case, and Bud sounds work without iCloud; closed-Case Find My beacons require iCloud keys."
+                            } else {
+                                "Using local Bluetooth model-ID & connected RSSI fallback. Earbuds, open Charging Case, and Bud sounds work without iCloud; closed-Case Find My beacons require iCloud keys."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                }
             }
 
             state.errorMessage?.let { err ->
@@ -388,11 +411,13 @@ fun FindMyNearbyScreen(
 
             // Debug-only controls (Case Mode selector, GATT Debug, BLE Telemetry) – hidden when Debug Mode is off
             if (debugMode) {
+                val vendorIdHook by me.kavishdevar.librepods.utils.XposedState.vendorIdHookFlow.collectAsState()
                 AnimatedVisibility(visible = showDebug) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         CaseSoundDebugControls(
                             caseState = caseSoundState,
                             liveCaseFmnaState = finder.latestFmnaStateFor(NearbyTargetKind.CASE),
+                            vendorIdHook = vendorIdHook,
                             showCaseGattDebug = showCaseGattDebug,
                             onToggleCaseGattDebug = { showCaseGattDebug = !showCaseGattDebug },
                             onSelectCaseMode = { caseSoundPlayer.setMode(it) },
@@ -823,6 +848,7 @@ private fun WarningBanner(
 private fun CaseSoundDebugControls(
     caseState: CaseSoundState,
     liveCaseFmnaState: String?,
+    vendorIdHook: Boolean,
     showCaseGattDebug: Boolean,
     onToggleCaseGattDebug: () -> Unit,
     onSelectCaseMode: (CaseSoundMode) -> Unit,
@@ -851,7 +877,11 @@ private fun CaseSoundDebugControls(
                         fontWeight = FontWeight.SemiBold
                     )
                     val fmnaLabel = liveCaseFmnaState ?: caseState.fmnaAdvertisedState
-                    val bridgeLabel = if (caseState.ownerBridgeArmed) "Owner LTK armed" else "DULT only"
+                    val bridgeLabel = when {
+                        !vendorIdHook -> "DULT only (Act as Apple Device off)"
+                        caseState.ownerBridgeArmed -> "Owner LTK armed"
+                        else -> "DULT only"
+                    }
                     Text(
                         text = "$bridgeLabel · State: $fmnaLabel",
                         style = MaterialTheme.typography.bodySmall,
@@ -866,14 +896,19 @@ private fun CaseSoundDebugControls(
                 )
             }
 
+            val availableModes = if (vendorIdHook) {
+                CaseSoundMode.entries
+            } else {
+                listOf(CaseSoundMode.AUTO, CaseSoundMode.DULT_ONLY)
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                CaseSoundMode.entries.forEach { mode ->
+                availableModes.forEach { mode ->
                     val selected = caseState.mode == mode
                     val chipText = when (mode) {
-                        CaseSoundMode.AUTO -> "Auto (A→B)"
+                        CaseSoundMode.AUTO -> if (vendorIdHook) "Auto (A→B)" else "Auto (DULT)"
                         CaseSoundMode.OWNER_ONLY -> "Owner"
                         CaseSoundMode.DULT_ONLY -> "DULT"
                     }

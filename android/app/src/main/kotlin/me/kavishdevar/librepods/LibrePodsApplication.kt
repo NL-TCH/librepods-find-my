@@ -105,6 +105,8 @@ class LibrePodsApplication: Application(), XposedServiceHelper.OnServiceListener
         Handler(Looper.getMainLooper()).postDelayed({ maybeRunAnisetteSelfTest() }, 5_000L)
 
         instance = this
+        XposedState.refreshRemotePrefs()
+        me.kavishdevar.librepods.core.privileged.PrivilegedShell.init()
         me.kavishdevar.librepods.utils.SettingsSavedToast.init(this)
         System.loadLibrary("hiddenapi")
 
@@ -168,12 +170,19 @@ class LibrePodsApplication: Application(), XposedServiceHelper.OnServiceListener
         BillingManager.provider.queryPurchases()
         XposedState.isAvailable = XposedServiceHolder.service != null
         XposedState.bluetoothScopeEnabled = XposedServiceHolder.service?.scope?.contains("com.google.android.bluetooth") == true || XposedServiceHolder.service?.scope?.contains("com.android.bluetooth") == true
+        XposedState.refreshRemotePrefs()
+        me.kavishdevar.librepods.core.privileged.PrivilegedShell.refreshStatus(checkRoot = false)
     }
 
     override fun onServiceBind(service: XposedService) {
         XposedServiceHolder.service = service
         XposedState.isAvailable = true
         XposedState.bluetoothScopeEnabled = XposedServiceHolder.service?.scope?.contains("com.google.android.bluetooth") == true || XposedServiceHolder.service?.scope?.contains("com.android.bluetooth") == true
+        XposedState.refreshRemotePrefs()
+        me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.onVendorIdHookChanged(
+            this,
+            XposedState.isVendorIdHookEnabled
+        )
     }
 
     override fun onServiceDied(p0: XposedService) {

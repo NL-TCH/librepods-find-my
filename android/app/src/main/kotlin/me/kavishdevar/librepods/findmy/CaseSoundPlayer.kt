@@ -152,9 +152,10 @@ class CaseSoundPlayer(context: Context) {
         val CMD_FMNA_NON_OWNER_START = byteArrayOf(0x01, 0x00, 0x03)
         val CMD_FMNA_NON_OWNER_STOP = byteArrayOf(0x01, 0x00, 0x04)
 
-        // Path B2 (Standard DULT on 15190001 / 8E0C0001)
+        // Path B2 (Standard DULT on 15190001 / 8E0C0001, IETF draft-ietf-dult-accessory-protocol, LE u16)
+        // 0x0300 = Sound_Start, 0x0301 = Sound_Stop, 0x0302 = Command_Response, 0x0303 = Sound_Completed
         val CMD_DULT_START = byteArrayOf(0x00, 0x03)
-        val CMD_DULT_STOP = byteArrayOf(0x00, 0x04)
+        val CMD_DULT_STOP = byteArrayOf(0x01, 0x03)
 
         @Volatile
         private var hiddenApiUnlocked = false
@@ -277,7 +278,12 @@ class CaseSoundPlayer(context: Context) {
         )
 
         scope.launch {
-            val armed = if (ownerBridgeChecked) {
+            val vendorHookOn = me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled
+            val armed = if (!vendorHookOn) {
+                ownerBridgeChecked = false
+                _state.value = _state.value.copy(ownerBridgeArmed = false)
+                false
+            } else if (ownerBridgeChecked) {
                 _state.value.ownerBridgeArmed
             } else {
                 withContext(Dispatchers.IO) { checkOwnerBridgeArmed() }.also {
@@ -327,7 +333,12 @@ class CaseSoundPlayer(context: Context) {
                     fallbackAllowed = false
                     pendingOwnerCandidates.clear()
                     currentOwnerCandidate = null
-                    beginAttempt(AttemptKind.OWNER, token)
+                    if (armed) {
+                        beginAttempt(AttemptKind.OWNER, token)
+                    } else {
+                        appendLog("Owner mode unavailable (Act as an Apple device off / bridge unarmed) → using DULT")
+                        beginAttempt(AttemptKind.DULT, token)
+                    }
                 }
                 CaseSoundMode.DULT_ONLY -> {
                     fallbackAllowed = false
@@ -477,13 +488,19 @@ class CaseSoundPlayer(context: Context) {
             }
 
             if (activeGattLease == null) {
-                activeGattLease = CaseGattCoordinator.acquire(
+                val acquired = CaseGattCoordinator.acquire(
                     owner = "CaseSoundPlayer",
                     priority = CaseGattCoordinator.Priority.USER_HIGH,
                     waitTimeoutMs = 4_000L
                 )
+                if (token != sessionToken) {
+                    CaseGattCoordinator.releaseImmediate(acquired)
+                    return@launch
+                }
+                activeGattLease = acquired
+            } else if (token != sessionToken) {
+                return@launch
             }
-            if (token != sessionToken) return@launch
 
             appendLog("connectGatt(TRANSPORT_LE) → $mac [$label]")
             startAttemptTimeout(token, label)
@@ -936,8 +953,8 @@ class CaseSoundPlayer(context: Context) {
         val op = (data[0].toInt() and 0xFF) or ((data[1].toInt() and 0xFF) shl 8)
         appendLog("DULT Indication: op=0x%04x len=${data.size}".format(Locale.US, op))
 
-        // 0x0302 = Sound_Completed
-        if (op == 0x0302) {
+        // 0x0303 = Sound_Completed
+        if (op == 0x0303) {
             timeoutJob?.cancel()
             teardownGattOnly()
             _state.value = _state.value.copy(
@@ -950,9 +967,13 @@ class CaseSoundPlayer(context: Context) {
             return
         }
 
-        // 0x0301 = Command_Response (op_hi/lo + echoed cmd + response_code)
-        if (op == 0x0301 && data.size >= 6) {
+        // 0x0302 = Command_Response (u16 op + u16 echoed_cmd + u16 response_status)
+        if (op == 0x0302 && data.size >= 6) {
+            val echoedCmd = (data[2].toInt() and 0xFF) or ((data[3].toInt() and 0xFF) shl 8)
             val status = (data[4].toInt() and 0xFF) or ((data[5].toInt() and 0xFF) shl 8)
+            appendLog(
+                "DULT Command_Response: cmd=0x%04x status=0x%04x".format(Locale.US, echoedCmd, status)
+            )
             if (awaitingStopClose) {
                 teardownGattOnly()
                 _state.value = _state.value.copy(
@@ -1202,6 +1223,7 @@ class CaseSoundPlayer(context: Context) {
      * Checks whether the local Stage-2 Owner LTK bridge is armed (without ever logging any LTK).
      */
     private fun checkOwnerBridgeArmed(): Boolean {
+        if (!me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled) return false
         val directStage2 = File(STAGE2_FLAG_PATH).exists()
         val directConf = OwnerConfigStore.read()
         if (directStage2 && directConf != null && directConf.enabled) {

@@ -20,11 +20,16 @@ internal const val TAG = "LibrePodsHook"
 internal const val MY_DEVICES = "com.heytap.mydevices"
 internal const val HIDE_LAUNCHER_ICON = "hide_launcher_icon"
 private const val LIBREPODS_PKG = "me.kavishdevar.librepods"
+private const val VENDOR_ID_HOOK_KEY = "vendor_id_hook"
 
 internal object ColorOsLauncherHide {
     fun installInLauncher(module: XposedModule, loader: ClassLoader) {
         runCatching {
             val prefs = module.getRemotePreferences(PREFS)
+            val mainPrefs = module.getRemotePreferences(LIBREPODS_PKG)
+            fun shouldHide(): Boolean =
+                mainPrefs.getBoolean(VENDOR_ID_HOOK_KEY, false) &&
+                    prefs.getBoolean(HIDE_LAUNCHER_ICON, false)
             val cls = loader.loadClass("android.content.pm.LauncherApps")
             val getList = cls.getDeclaredMethod(
                 "getActivityList",
@@ -33,7 +38,7 @@ internal object ColorOsLauncherHide {
             )
             module.hook(getList).intercept { chain ->
                 val result = chain.proceed()
-                if (!prefs.getBoolean(HIDE_LAUNCHER_ICON, false)) return@intercept result
+                if (!shouldHide()) return@intercept result
                 @Suppress("UNCHECKED_CAST")
                 val list = result as? List<android.content.pm.LauncherActivityInfo> ?: return@intercept result
                 list.filterNot { info ->
@@ -47,7 +52,7 @@ internal object ColorOsLauncherHide {
             )
             module.hook(resolve).intercept { chain ->
                 val result = chain.proceed()
-                if (!prefs.getBoolean(HIDE_LAUNCHER_ICON, false)) return@intercept result
+                if (!shouldHide()) return@intercept result
                 val info = result as? android.content.pm.LauncherActivityInfo ?: return@intercept result
                 if (runCatching { info.componentName?.packageName == LIBREPODS_PKG }.getOrDefault(false)) {
                     null
@@ -62,11 +67,15 @@ internal object ColorOsLauncherHide {
     fun installInSystemServer(module: XposedModule, loader: ClassLoader) {
         runCatching {
             val prefs = module.getRemotePreferences(PREFS)
+            val mainPrefs = module.getRemotePreferences(LIBREPODS_PKG)
+            fun shouldHide(): Boolean =
+                mainPrefs.getBoolean(VENDOR_ID_HOOK_KEY, false) &&
+                    prefs.getBoolean(HIDE_LAUNCHER_ICON, false)
             val cls = loader.loadClass("com.android.server.pm.LauncherAppsService\$LauncherAppsImpl")
             for (m in cls.declaredMethods) {
                 if (m.name == "shouldShowSyntheticActivity" || m.name == "isAppDetailsActivityEnabled") {
                     module.hook(m).intercept { chain ->
-                        if (prefs.getBoolean(HIDE_LAUNCHER_ICON, false)) {
+                        if (shouldHide()) {
                             val isLibrePods = chain.args.any { arg ->
                                 arg == LIBREPODS_PKG ||
                                     (arg as? android.content.pm.ApplicationInfo)?.packageName == LIBREPODS_PKG
@@ -77,7 +86,7 @@ internal object ColorOsLauncherHide {
                     }
                 } else if (m.name == "generateApplicationInfoForSyntheticActivity") {
                     module.hook(m).intercept { chain ->
-                        if (prefs.getBoolean(HIDE_LAUNCHER_ICON, false)) {
+                        if (shouldHide()) {
                             val isLibrePods = chain.args.any { arg ->
                                 arg == LIBREPODS_PKG ||
                                     (arg as? android.content.pm.ApplicationInfo)?.packageName == LIBREPODS_PKG
@@ -120,9 +129,15 @@ internal object ColorOsHooks {
 internal class ColorOsHost(val module: XposedModule, val pkg: String, val loader: ClassLoader) {
     val main = Handler(Looper.getMainLooper())
     private val prefs = module.getRemotePreferences(PREFS)
+    private val mainPrefs = module.getRemotePreferences(LIBREPODS_PKG)
     private var lastTime = 0L
     private var lastPopupTime = 0L
     @Volatile private var current: MockRequest? = null
+    private val mainListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == VENDOR_ID_HOOK_KEY) {
+            main.post { refresh() }
+        }
+    }
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
             REQUEST, LIVE_STATE, COLOROS_ENABLED -> main.post { refresh() }
@@ -204,7 +219,10 @@ internal class ColorOsHost(val module: XposedModule, val pkg: String, val loader
         }.onFailure { Log.w(TAG, "Failed to handle AirpodsDiscoveryActivity request", it) }
     }
 
-    fun isEnabled(): Boolean = runCatching { prefs.getBoolean(COLOROS_ENABLED, true) }.getOrDefault(true)
+    fun isEnabled(): Boolean = runCatching {
+        mainPrefs.getBoolean(VENDOR_ID_HOOK_KEY, false) &&
+            prefs.getBoolean(COLOROS_ENABLED, true)
+    }.getOrDefault(false)
 
     fun isSettingsSavedToastEnabled(): Boolean =
         runCatching { prefs.getBoolean(SETTINGS_SAVED_TOAST_ENABLED, true) }.getOrDefault(true)
@@ -272,6 +290,7 @@ internal class ColorOsHost(val module: XposedModule, val pkg: String, val loader
             "com.android.settings" -> return
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
+        mainPrefs.registerOnSharedPreferenceChangeListener(mainListener)
         main.post { refresh() }
         if (pkg == "com.android.systemui" && android.app.Application.getProcessName() == pkg) {
             main.post { workoutFluidCloud?.onWorkoutStateJson(prefs.getString(WORKOUT_LIVE_STATE, null)) }

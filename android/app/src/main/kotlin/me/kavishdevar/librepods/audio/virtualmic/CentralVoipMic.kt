@@ -28,7 +28,8 @@ internal object CentralVoipMic {
                     .getMethod("currentApplication").invoke(null) as Application
                 val audio = checkNotNull(app.getSystemService(AudioManager::class.java))
                 val prefs = module.getRemotePreferences(VirtualMicIpc.TARGET_PACKAGE)
-                fun enabled() = prefs.getBoolean(VoipCapture.CENTRAL, false) &&
+                fun enabled() = prefs.getBoolean("vendor_id_hook", false) &&
+                    prefs.getBoolean(VoipCapture.CENTRAL, false) &&
                     prefs.getBoolean(VirtualMicPrefs.KEY_ENABLED, false)
                 fun allowed() = enabled() && VoipCapture.allowed(app)
                 var retryAt = 0L

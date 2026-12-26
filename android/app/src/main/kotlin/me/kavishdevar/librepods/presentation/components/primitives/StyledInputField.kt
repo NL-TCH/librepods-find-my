@@ -74,6 +74,65 @@ fun StyledInputField(
             )
         }
 
+        DesignSystem.COUI -> {
+            val couiColors = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme
+            val minHeight = if (singleLine) 54.dp else 112.dp
+            Row(
+                verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = minHeight)
+                    .background(
+                        couiColors.container8,
+                        RoundedCornerShape(16.dp)
+                    )
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .pointerInput(Unit) {
+                        detectTapGestures { focusRequester.requestFocus() }
+                    }
+            ) {
+                BasicTextField(
+                    state = inputState,
+                    lineLimits = if (singleLine) TextFieldLineLimits.SingleLine else TextFieldLineLimits.Default,
+                    textStyle = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM.copy(color = couiColors.labelPrimary),
+                    cursorBrush = SolidColor(couiColors.primary),
+                    decorator = { innerTextField ->
+                        Row(
+                            verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                if (inputState.text.isEmpty() && placeholder.isNotEmpty()) {
+                                    Text(
+                                        text = placeholder,
+                                        style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyM,
+                                        color = couiColors.labelSecondary
+                                    )
+                                }
+                                innerTextField()
+                            }
+                            if (singleLine && inputState.text.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { inputState.clearText() },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = LocalIcons.current.CloseCircle,
+                                        contentDescription = "Clear text",
+                                        tint = couiColors.labelSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(focusRequester)
+                )
+            }
+        }
+
         DesignSystem.Apple -> {
             val minHeight = if (singleLine) 58.dp else 120.dp
             val verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top

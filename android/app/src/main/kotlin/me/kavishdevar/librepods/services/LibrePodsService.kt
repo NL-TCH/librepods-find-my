@@ -167,7 +167,7 @@ class LibrePodsService: Service() {
             scope = serviceCoroutineScope,
 
             scanMode = ScanSettings.SCAN_MODE_BALANCED,
-            reportDelay = 500L,
+            reportDelay = 0L,
 
             getDevices = { devices.value },
 
@@ -191,6 +191,10 @@ class LibrePodsService: Service() {
 
     private val proximityCardWindow: ProximityCardWindow by lazy {
         (application as LibrePodsApplication).proximityCardWindow
+    }
+
+    private val colorOsLiveUpdateManager: ColorOsLiveUpdateManager by lazy {
+        ColorOsLiveUpdateManager(applicationContext)
     }
 
     /** `true`, wenn die aktuell sichtbare Karte aus [observeUnpairedAirPods] stammt. */
@@ -499,14 +503,14 @@ class LibrePodsService: Service() {
      * vorher länger als diese Zeit eine L2CAP-/Bluetooth-Verbindung – dann ist das Gerät
      * bereits verbunden und es gibt nichts zu zeigen.
      */
-    private val linkStableMs = 3_000L
+    private val linkStableMs = 5_000L
 
     /**
      * Sperrfrist nach dem Ende einer solchen „echten“ Verbindung.
      *
      * Erst diese Zeit nach dem letzten stabilen Link darf die Karte wieder erscheinen.
      */
-    private val linkReleaseGraceMs = 3_000L
+    private val linkReleaseGraceMs = 1_500L
 
     /** Beginn der aktuell laufenden Verbindung je Gerät. */
     private val linkStartedAt = mutableMapOf<MacAddress, Long>()
@@ -855,6 +859,18 @@ class LibrePodsService: Service() {
 
         spatialHeadTracking.start()
 
+        val powerMgr = getSystemService(android.os.PowerManager::class.java)
+        bleManager.setScreenInteractive(powerMgr?.isInteractive != false)
+        bleManager.setL2capConnected(initialConnectedApple != null)
+        runCatching {
+            registerReceiver(
+                screenStateReceiver,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                }
+            )
+        }
         bleManager.start()
 
         observeUnpairedAirPods()
@@ -954,15 +970,25 @@ class LibrePodsService: Service() {
 
     private var colorOsControlReceiver: BroadcastReceiver? = null
 
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> bleManager.setScreenInteractive(true)
+                Intent.ACTION_SCREEN_OFF -> bleManager.setScreenInteractive(false)
+            }
+        }
+    }
+
     override fun onDestroy() {
         leftBehindMonitor.onServiceDestroyed()
         ownerKeepAliveManager.onServiceDestroyed()
         colorOsControlReceiver?.let { runCatching { unregisterReceiver(it) } }
         colorOsControlReceiver = null
+        runCatching { unregisterReceiver(screenStateReceiver) }
         virtualMic.shutdown()
         spatialHeadTracking.stop()
         unregisterBluetoothReceivers()
-        bleManager.stop()
+        bleManager.shutdown()
         serviceCoroutineScope.cancel("Service stopped")
         super.onDestroy()
     }
@@ -1221,7 +1247,40 @@ class LibrePodsService: Service() {
         serviceCoroutineScope.launch {
             var previousConnectionState = ConnectionState.DISCONNECTED
             device.connectionState.collect { state ->
+                val anyConnected = devices.value.values.any {
+                    it.connectionState.value == ConnectionState.CONNECTED
+                }
+                bleManager.setL2capConnected(anyConnected)
                 if (proximityCardWindow.isVisible) proximityCardWindow.updateConnectionState(state == ConnectionState.CONNECTED)
+
+                if (device is AppleDevice) {
+                    val now = System.currentTimeMillis()
+                    if (previousConnectionState != ConnectionState.CONNECTED && state == ConnectionState.CONNECTED) {
+                        linkStartedAt.putIfAbsent(device.macAddress, now)
+                        lastStableLinkEndAt.remove(device.macAddress)
+                    } else if (previousConnectionState == ConnectionState.CONNECTED && state != ConnectionState.CONNECTED) {
+                        val began = linkStartedAt.remove(device.macAddress)
+                        if (began != null && began > 0L && now - began >= linkStableMs) {
+                            lastStableLinkEndAt[device.macAddress] = now
+                        }
+                    }
+                }
+
+                if (device is AppleDevice && (
+                    (previousConnectionState == ConnectionState.CONNECTED && state != ConnectionState.CONNECTED) ||
+                        (state == ConnectionState.DISCONNECTED && !device.state.value.caseLidOpen)
+                    )
+                ) {
+                    if (proximityCardWindow.isVisible && !unpairedCardShown) {
+                        Log.i(TAG, "AirPods getrennt ($previousConnectionState -> $state) – Bottom-Popup schließen")
+                        popupWaitJob?.cancel()
+                        lidCloseJob?.cancel()
+                        proximityCardWindow.close()
+                        me.kavishdevar.librepods.xposed.coloros.closeColorOsNativePopup()
+                        lastBottomPopupShownAtMs = 0L
+                    }
+                    colorOsLiveUpdateManager.cancelConnected()
+                }
 
                 if (previousConnectionState == ConnectionState.DISCONNECTED && state == ConnectionState.AVAILABLE) {
                     when (device) {
@@ -1427,6 +1486,32 @@ class LibrePodsService: Service() {
                         showProximityCardOnLidOpen(device, state)
                     } else {
                         scheduleProximityCardClose(device)
+                    }
+                }
+
+                // In-Ear-Erkennung & schneller Deckel-Offen-Popup-Trigger über AACP:
+                // 1) Wird ein Bud ins Ohr gesetzt, Popup sofort schließen.
+                // 2) Verbinden die AirPods frisch (<3s) mit Bud(s) im Case und keinem Bud im Ohr,
+                //    Popup sofort zeigen (ohne auf das nächste 2s-BLE-Scanfenster zu warten).
+                if (state.componentState != previousState.componentState) {
+                    val anyInEarNow = state.componentState.any { it.status == ComponentStatus.IN_EAR }
+                    val anyInCaseNow = state.componentState.any { it.status == ComponentStatus.IN_CASE }
+                    if (anyInEarNow) {
+                        if (proximityCardWindow.isVisible && !unpairedCardShown) {
+                            Log.i(TAG, "Bud im Ohr erkannt – Bottom-Popup schließen (${device.macAddress.toRedactedString()})")
+                            popupWaitJob?.cancel()
+                            lidCloseJob?.cancel()
+                            proximityCardWindow.close()
+                            me.kavishdevar.librepods.xposed.coloros.closeColorOsNativePopup()
+                        }
+                    } else if (
+                        anyInCaseNow &&
+                        device.connectionState.value == ConnectionState.CONNECTED &&
+                        proximityCardAllowed() &&
+                        !proximityCardWindow.isVisible
+                    ) {
+                        lidCloseJob?.cancel()
+                        showProximityCardOnLidOpen(device, state, force = true)
                     }
                 }
 
@@ -1785,7 +1870,7 @@ class LibrePodsService: Service() {
             proximityCardWindow.updateConnectionState(device.connectionState.value == ConnectionState.CONNECTED)
             return
         }
-        if (now - lastBottomPopupShownAtMs in 0L..5_000L && lastBottomPopupShownMac.equals(mac, ignoreCase = true)) {
+        if (now - lastBottomPopupShownAtMs in 0L..2_000L && lastBottomPopupShownMac.equals(mac, ignoreCase = true)) {
             Log.d(TAG, "Doppeltes Bottom-Popup für ${device.macAddress.toRedactedString()} unterdrückt")
             return
         }
@@ -1818,10 +1903,11 @@ class LibrePodsService: Service() {
         popupWaitJob?.cancel()
         lidCloseJob?.cancel()
         lidCloseJob = serviceCoroutineScope.launch {
-            delay(700)
+            delay(500)
             if (!device.state.value.caseLidOpen && !unpairedCardShown) {
                 proximityCardWindow.close()
                 me.kavishdevar.librepods.xposed.coloros.closeColorOsNativePopup()
+                lastBottomPopupShownAtMs = 0L
             }
         }
     }
@@ -1932,13 +2018,18 @@ class LibrePodsService: Service() {
                 }
 
                 if (settings.showIslandPopup) {
-                    if (me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isEnabled(this) &&
-                        me.kavishdevar.librepods.utils.XposedServiceHolder.bindings.value != null
-                    ) {
+                    val colorOsUiEnabled = me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isEnabled(this)
+                    val colorOsNativeHooks = me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isNativeHooksEnabled(this)
+                    if (colorOsNativeHooks && me.kavishdevar.librepods.utils.XposedServiceHolder.bindings.value != null) {
                         if (type == IslandType.CONNECTED) {
                             me.kavishdevar.librepods.xposed.coloros.triggerColorOsConnectedCapsule(this, device)
                         }
-                        Log.i(TAG, "ColorOS integration enabled – skipping LibrePods Island popup")
+                        Log.i(TAG, "ColorOS native hooks enabled – triggered native Fluid Cloud capsule")
+                        return
+                    }
+                    if (colorOsUiEnabled && type == IslandType.CONNECTED && colorOsLiveUpdateManager.canUseAndroid16LiveUpdates()) {
+                        colorOsLiveUpdateManager.showConnected(device)
+                        Log.i(TAG, "ColorOS Non-Root Live Update triggered for connected AirPods")
                         return
                     }
                     if (!Settings.canDrawOverlays(this)) {
@@ -2164,51 +2255,57 @@ class LibrePodsService: Service() {
     }
 
     fun updateWorkoutNotification(state: WorkoutState = workoutManager.state.value) {
-        val notificationManager = getSystemService(NotificationManager::class.java)
-        val colorOsNative = me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isEnabled(this)
+        val colorOsNative = me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs.isNativeHooksEnabled(this)
+        val liveDeviceBpm = _devices.value.values
+            .filterIsInstance<AppleDevice>()
+            .firstNotNullOfOrNull { it.state.value.currentHeartRate?.bpm?.takeIf { b -> b > 0 } }
 
-        // Sync workout telemetry to ColorOS 17 Fluid Cloud (SystemUI hook via librepods_coloros remote prefs)
-        val publishedToFluidCloud = runCatching {
-            val rawSamples = state.samples
-            val maxPoints = 120
-            val compactSamples = if (rawSamples.size <= maxPoints) {
-                IntArray(rawSamples.size) { rawSamples[it].bpm }
-            } else {
-                IntArray(maxPoints) { i ->
-                    val idx = ((i.toFloat() / (maxPoints - 1)) * (rawSamples.size - 1)).toInt()
-                        .coerceIn(0, rawSamples.lastIndex)
-                    rawSamples[idx].bpm
+        // Sync workout telemetry to ColorOS 17 native Xposed Fluid Cloud ONLY when native hooks are active
+        val publishedToFluidCloud = if (colorOsNative) {
+            runCatching {
+                val rawSamples = state.samples
+                val maxPoints = 120
+                val compactSamples = if (rawSamples.size <= maxPoints) {
+                    IntArray(rawSamples.size) { rawSamples[it].bpm }
+                } else {
+                    IntArray(maxPoints) { i ->
+                        val idx = ((i.toFloat() / (maxPoints - 1)) * (rawSamples.size - 1)).toInt()
+                            .coerceIn(0, rawSamples.lastIndex)
+                        rawSamples[idx].bpm
+                    }
                 }
-            }
-            val liveDeviceBpm = _devices.value.values
-                .filterIsInstance<AppleDevice>()
-                .firstNotNullOfOrNull { it.state.value.currentHeartRate?.bpm?.takeIf { b -> b > 0 } }
-            val fluidState = me.kavishdevar.librepods.xposed.coloros.WorkoutFluidState(
-                active = state.active && colorOsNative,
-                paused = state.paused,
-                bpm = state.latestBpm ?: liveDeviceBpm ?: -1,
-                elapsedSeconds = state.measuredSeconds,
-                minBpm = state.minBpm ?: -1,
-                avgBpm = state.averageBpm ?: -1,
-                maxBpm = state.maxBpm ?: -1,
-                samples = compactSamples,
-                zoneCounts = IntArray(5) { state.zoneCounts.getOrElse(it) { 0 } },
-                time = System.currentTimeMillis()
-            )
-            me.kavishdevar.librepods.xposed.coloros.publishColorOsWorkoutState(fluidState)
-        }.onFailure { Log.w(TAG, "Failed to sync workout state to ColorOS Fluid Cloud", it) }.getOrDefault(false)
+                val fluidState = me.kavishdevar.librepods.xposed.coloros.WorkoutFluidState(
+                    active = state.active,
+                    paused = state.paused,
+                    bpm = state.latestBpm ?: liveDeviceBpm ?: -1,
+                    elapsedSeconds = state.measuredSeconds,
+                    minBpm = state.minBpm ?: -1,
+                    avgBpm = state.averageBpm ?: -1,
+                    maxBpm = state.maxBpm ?: -1,
+                    samples = compactSamples,
+                    zoneCounts = IntArray(5) { state.zoneCounts.getOrElse(it) { 0 } },
+                    time = System.currentTimeMillis()
+                )
+                me.kavishdevar.librepods.xposed.coloros.publishColorOsWorkoutState(fluidState)
+            }.onFailure { Log.w(TAG, "Failed to sync workout state to ColorOS Fluid Cloud", it) }.getOrDefault(false)
+        } else {
+            false
+        }
 
         if (!state.active || (colorOsNative && publishedToFluidCloud)) {
-            notificationManager.cancel(WORKOUT_NOTIFICATION_ID)
+            colorOsLiveUpdateManager.cancelWorkout()
             return
         }
 
-        ensureWorkoutChannel()
-        runCatching {
-            notificationManager.notify(WORKOUT_NOTIFICATION_ID, buildWorkoutNotification(state))
-        }.onFailure {
-            Log.w(TAG, "Could not post workout notification", it)
-        }
+        colorOsLiveUpdateManager.showWorkout(
+            state = state,
+            liveFallbackBpm = liveDeviceBpm,
+            pauseAction = workoutAction(
+                if (state.paused) ACTION_WORKOUT_RESUME else ACTION_WORKOUT_PAUSE,
+                21
+            ),
+            endAction = workoutAction(ACTION_WORKOUT_END, 22)
+        )
     }
 
     private fun workoutAction(action: String, requestCode: Int): PendingIntent =
@@ -3023,7 +3120,8 @@ class LibrePodsService: Service() {
             Log.e(TAG, "Standard send of VoIP PendingIntent failed", e)
         }
 
-        if (ShizukuHeadTracker.isRootAvailable()) {
+        val privilegedShell = me.kavishdevar.librepods.core.privileged.PrivilegedShell
+        if (privilegedShell.hasShizukuPermission() || privilegedShell.isRootAvailable()) {
             try {
                 val intentMethod = PendingIntent::class.java.getDeclaredMethod("getIntent")
                 val intent = intentMethod.invoke(pendingIntent) as? Intent
@@ -3033,28 +3131,25 @@ class LibrePodsService: Service() {
                     val isBroadcast = pendingIntent.isBroadcast
                     val isService = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) pendingIntent.isForegroundService else false
 
-                    Log.i(TAG, "Root fallback for VoIP intent: action=$action, component=$component, isBroadcast=$isBroadcast, isService=$isService")
+                    Log.i(TAG, "Privileged fallback (Shizuku-first) for VoIP intent: action=$action, component=$component, isBroadcast=$isBroadcast, isService=$isService")
 
                     if (component.isNotEmpty()) {
                         if (isBroadcast) {
-                            Runtime.getRuntime().exec(arrayOf("su", "-c", "am broadcast -a \"$action\" -n \"$component\"")).waitFor()
+                            privilegedShell.execArgs(arrayOf("am", "broadcast", "-a", action, "-n", component))
                         } else if (isService) {
-                            Runtime.getRuntime().exec(arrayOf("su", "-c", "am start-foreground-service -a \"$action\" -n \"$component\"")).waitFor()
+                            privilegedShell.execArgs(arrayOf("am", "start-foreground-service", "-a", action, "-n", component))
                         } else {
-                            Runtime.getRuntime().exec(arrayOf("su", "-c", "am start -W --display 0 -a \"$action\" -n \"$component\" --flag 0x10000000")).waitFor()
-                            Runtime.getRuntime().exec(arrayOf("su", "-c", "am start -a \"$action\" -n \"$component\"")).waitFor()
+                            privilegedShell.execArgs(arrayOf("am", "start", "-W", "--display", "0", "-a", action, "-n", component, "--flag", "0x10000000"))
+                            privilegedShell.execArgs(arrayOf("am", "start", "-a", action, "-n", component))
                         }
                     } else if (action.isNotEmpty()) {
-                        Runtime.getRuntime().exec(arrayOf("su", "-c", "am start -a \"$action\"")).waitFor()
+                        privilegedShell.execArgs(arrayOf("am", "start", "-a", action))
                     }
                 }
             } catch (t: Throwable) {
-                // Kein Root ist der Normalfall – der Standard-Versand oben hat bereits
-                // funktioniert. Deshalb nur eine knappe Warnung statt eines Stacktraces,
-                // der wie ein echter Fehler aussieht.
                 Log.w(
                     TAG,
-                    "Root-Fallback für VoIP-PendingIntent nicht möglich: " +
+                    "Privileged-Fallback für VoIP-PendingIntent nicht möglich: " +
                         "${t.javaClass.simpleName}: ${t.message}"
                 )
             }
@@ -3073,9 +3168,10 @@ class LibrePodsService: Service() {
         }
 
         try {
-            val cmd = "input keyevent $keyCode"
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
-            p.waitFor()
+            // Shizuku first, Root only as fallback
+            me.kavishdevar.librepods.core.privileged.PrivilegedShell.execArgs(
+                arrayOf("input", "keyevent", keyCode.toString())
+            )
         } catch (_: Exception) {}
     }
 
@@ -3403,16 +3499,14 @@ class LibrePodsService: Service() {
                 ShizukuHeadTracker.grantWriteSecureSettingsViaShizuku(this@LibrePodsService)
                 if (enableNotificationListenerDirectly()) continue
 
-                if (ShizukuHeadTracker.isRootAvailable()) {
-                    try {
-                        val component = "$packageName/${LibrePodsNotificationListenerService::class.java.name}"
-                        Runtime.getRuntime()
-                            .exec(arrayOf("su", "-c", "cmd notification allow_listener $component"))
-                            .waitFor()
-                        Log.i(TAG, "Watchdog hat den Notification-Listener via Root eingetragen")
-                    } catch (t: Throwable) {
-                        Log.e(TAG, "Watchdog konnte den Notification-Listener nicht eintragen", t)
-                    }
+                val component = "$packageName/${LibrePodsNotificationListenerService::class.java.name}"
+                val allowRes = me.kavishdevar.librepods.core.privileged.PrivilegedShell.execArgs(
+                    arrayOf("cmd", "notification", "allow_listener", component)
+                )
+                if (allowRes.isSuccess) {
+                    Log.i(TAG, "Watchdog hat den Notification-Listener via ${allowRes.backend} eingetragen")
+                } else if (allowRes.backend != me.kavishdevar.librepods.core.privileged.PrivilegedShell.Backend.NONE) {
+                    Log.e(TAG, "Watchdog konnte den Notification-Listener nicht eintragen (${allowRes.backend}, exit=${allowRes.exitCode})")
                 }
             }
         }
@@ -3420,20 +3514,53 @@ class LibrePodsService: Service() {
 
     private fun startAccessibilityWatchdog() {
         serviceCoroutineScope.launch(Dispatchers.IO) {
+            val shell = me.kavishdevar.librepods.core.privileged.PrivilegedShell
             ShizukuHeadTracker.grantWriteSecureSettingsViaShizuku(this@LibrePodsService)
 
             val serviceComponent = "me.kavishdevar.librepods/me.kavishdevar.librepods.services.LibrePodsAccessibilityService"
             val fgsComponent = "me.kavishdevar.librepods/.services.LibrePodsService"
 
-            if (ShizukuHeadTracker.isRootAvailable()) {
+            if (shell.hasShizukuPermission() || shell.isRootAvailable()) {
                 try {
-                    val script = "cat << 'EOF' > /data/local/tmp/librepods_watchdog.sh\n#!/system/bin/sh\nSERVICE=\"$serviceComponent\"\nFGS=\"$fgsComponent\"\nwhile true; do\n  if ! pidof me.kavishdevar.librepods >/dev/null 2>&1; then\n    am start-foreground-service -n \"\$FGS\" >/dev/null 2>&1\n  fi\n  CUR=\$(settings get secure enabled_accessibility_services)\n  if [ \"\$CUR\" = \"null\" ] || [ -z \"\$CUR\" ]; then\n    settings put secure enabled_accessibility_services \"\$SERVICE\"\n    settings put secure accessibility_enabled 1\n    settings put system oplus_accessibility_enabled 1\n  elif ! echo \"\$CUR\" | grep -q \"\$SERVICE\"; then\n    settings put secure enabled_accessibility_services \"\$SERVICE:\$CUR\"\n    settings put secure accessibility_enabled 1\n    settings put system oplus_accessibility_enabled 1\n  fi\n  sleep 3\ndone\nEOF\nchmod 755 /data/local/tmp/librepods_watchdog.sh\npkill -f librepods_watchdog.sh\nnohup /data/local/tmp/librepods_watchdog.sh >/dev/null 2>&1 &\n"
+                    val script = """
+                        rm -f /data/local/tmp/librepods_watchdog.sh
+                        cat << 'EOF' > /data/local/tmp/librepods_watchdog.sh
+                        #!/system/bin/sh
+                        SERVICE="$serviceComponent"
+                        FGS="$fgsComponent"
+                        while true; do
+                          if ! pidof me.kavishdevar.librepods >/dev/null 2>&1; then
+                            am start-foreground-service -n "${'$'}FGS" >/dev/null 2>&1
+                          fi
+                          CUR=${'$'}(settings get secure enabled_accessibility_services)
+                          if [ "${'$'}CUR" = "null" ] || [ -z "${'$'}CUR" ]; then
+                            settings put secure enabled_accessibility_services "${'$'}SERVICE"
+                            settings put secure accessibility_enabled 1
+                            settings put system oplus_accessibility_enabled 1
+                          elif ! echo "${'$'}CUR" | grep -q "${'$'}SERVICE"; then
+                            settings put secure enabled_accessibility_services "${'$'}SERVICE:${'$'}CUR"
+                            settings put secure accessibility_enabled 1
+                            settings put system oplus_accessibility_enabled 1
+                          fi
+                          sleep 3
+                        done
+                        EOF
+                        chmod 755 /data/local/tmp/librepods_watchdog.sh
+                        for p in ${'$'}(pgrep -f '^/system/bin/sh /data/local/tmp/librepods_watchdog.sh'); do
+                          [ "${'$'}p" != "${'$'}${'$'}" ] && kill "${'$'}p" 2>/dev/null
+                        done
+                        nohup /system/bin/sh /data/local/tmp/librepods_watchdog.sh </dev/null >/dev/null 2>&1 &
+                        exit 0
+                    """.trimIndent()
 
-                    val p = Runtime.getRuntime().exec(arrayOf("su", "-c", script))
-                    p.waitFor()
-                    Log.i(TAG, "Successfully deployed and launched unkillable Root Watchdog script in /data/local/tmp/librepods_watchdog.sh")
+                    val res = shell.execShell(script)
+                    if (res.isSuccess) {
+                        Log.i(TAG, "Launched Watchdog script in /data/local/tmp/librepods_watchdog.sh via ${res.backend}")
+                    } else {
+                        Log.w(TAG, "Watchdog script launch returned exit=${res.exitCode} via ${res.backend}")
+                    }
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Failed to launch Root Watchdog Daemon script", t)
+                    Log.e(TAG, "Failed to launch Watchdog Daemon script", t)
                 }
             }
 
@@ -3466,12 +3593,12 @@ class LibrePodsService: Service() {
                     ShizukuHeadTracker.grantWriteSecureSettingsViaShizuku(this@LibrePodsService)
 
                     val enabledDirectly = enableAccessibilityDirectly()
-                    if (!enabledDirectly && ShizukuHeadTracker.isRootAvailable()) {
+                    if (!enabledDirectly && (shell.hasShizukuPermission() || shell.isRootAvailable())) {
                         try {
-                            val cur = try {
-                                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "settings get secure enabled_accessibility_services"))
-                                p.inputStream.bufferedReader().readText().trim()
-                            } catch (_: Exception) { "" }
+                            val curRes = shell.execArgs(
+                                arrayOf("settings", "get", "secure", "enabled_accessibility_services")
+                            )
+                            val cur = if (curRes.isSuccess) curRes.stdout.trim() else ""
 
                             val cleanCur = if (cur == "null") "" else cur
                             val newServices = if (cleanCur.isEmpty()) {
@@ -3482,10 +3609,12 @@ class LibrePodsService: Service() {
                                 cleanCur
                             }
 
-                            Runtime.getRuntime().exec(arrayOf("su", "-c", "settings put secure accessibility_enabled 1")).waitFor()
-                            Runtime.getRuntime().exec(arrayOf("su", "-c", "settings put system oplus_accessibility_enabled 1")).waitFor()
-                            Runtime.getRuntime().exec(arrayOf("su", "-c", "settings put secure enabled_accessibility_services \"$newServices\"")).waitFor()
-                            Log.i(TAG, "Watchdog re-enabled LibrePodsAccessibilityService via Root ($newServices)")
+                            shell.execArgs(arrayOf("settings", "put", "secure", "accessibility_enabled", "1"))
+                            shell.execArgs(arrayOf("settings", "put", "system", "oplus_accessibility_enabled", "1"))
+                            val putRes = shell.execArgs(
+                                arrayOf("settings", "put", "secure", "enabled_accessibility_services", newServices)
+                            )
+                            Log.i(TAG, "Watchdog re-enabled LibrePodsAccessibilityService via ${putRes.backend} ($newServices)")
                         } catch (t: Throwable) {
                             Log.e(TAG, "Watchdog error re-enabling accessibility service", t)
                         }

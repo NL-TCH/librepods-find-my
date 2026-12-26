@@ -21,12 +21,12 @@ val update1_0_0 = listOf(
             descriptionRes = R.string.update_equalizer_description,
             demoComposeable = @Composable {
                 val design = LocalDesign.current
-                
+
                 when (design.system) {
                     DesignSystem.Apple -> {
                         EqualizerScreenPreviewApple()
                     }
-                    DesignSystem.Material -> {
+                    DesignSystem.Material, DesignSystem.COUI -> {
                         EqualizerScreenPreviewMaterial()
                     }
                 }

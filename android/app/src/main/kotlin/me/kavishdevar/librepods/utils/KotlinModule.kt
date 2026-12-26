@@ -223,9 +223,13 @@ class KotlinModule: XposedModule() {
             )
 
             var hooked = 0
+            val mainPrefs = getRemotePreferences("me.kavishdevar.librepods")
             for (methodName in listOf("writeCharacteristic", "writeDescriptor")) {
                 for (method in gattServiceClass.declaredMethods.filter { it.name == methodName }) {
                     hook(method).intercept { chain ->
+                        if (!runCatching { mainPrefs.getBoolean("vendor_id_hook", false) }.getOrDefault(false)) {
+                            return@intercept chain.proceed()
+                        }
                         val args = chain.args
                         // On this Android build the binder method carries BluetoothDevice,
                         // not a String address. Keep the String fallback for other builds.

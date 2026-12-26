@@ -41,9 +41,14 @@ import dev.chrisbanes.haze.blur.LocalHazeBlurStyle
 import dev.chrisbanes.haze.blur.materials.HazeMaterials
 import dev.chrisbanes.haze.glass.GlassAccessibilitySettings
 import dev.chrisbanes.haze.glass.LocalGlassAccessibilitySettings
+import androidx.compose.runtime.remember
+import io.github.suqi8.coui.kmp.theme.COUITheme
+import io.github.suqi8.coui.kmp.theme.ColorSchemeMode
+import io.github.suqi8.coui.kmp.theme.ThemeController
 import me.kavishdevar.librepods.data.app.AccessibilitySettings
 import me.kavishdevar.librepods.data.app.ColorStyle
 import me.kavishdevar.librepods.data.app.Design
+import me.kavishdevar.librepods.data.app.DesignSystem
 import me.kavishdevar.librepods.data.app.FontFamilyOption
 import me.kavishdevar.librepods.data.app.FontSettings
 import me.kavishdevar.librepods.data.app.IconStyle
@@ -104,79 +109,151 @@ fun LibrePodsTheme(
     fontSettings: FontSettings = FontSettings(),
     content: @Composable () -> Unit
 ) {
-    val typography = when(fontSettings.fontFamilyOption) {
-        FontFamilyOption.SystemDefault -> Typography()
-        FontFamilyOption.RobotoFlex -> RobotoFlexTypography
-        FontFamilyOption.RobotoFlexExpressive -> RobotoFlexExpressiveTypography
-        FontFamilyOption.Inter -> InterTypography
+    val isCoui = design.system == DesignSystem.COUI
+    val couiController = remember(darkTheme) {
+        ThemeController(
+            colorSchemeMode = if (darkTheme) ColorSchemeMode.Dark else ColorSchemeMode.Light,
+            darkStyle = null
+        )
     }
 
-    CompositionLocalProvider(
-        LocalDesign provides design,
-        LocalAccessibilitySettings provides accessibilitySettings,
-        LocalIcons provides when (design.iconStyle) {
-            IconStyle.Material -> MaterialIcons
-            IconStyle.Apple -> AppleIcons
-        },
-        LocalGlassAccessibilitySettings provides GlassAccessibilitySettings(
-            reduceTransparency = accessibilitySettings.reduceTransparency,
-            increaseContrast = accessibilitySettings.increaseContrast,
-            showBorders = accessibilitySettings.showBorders,
-        ),
-        LocalHazePerformanceMode provides HazePerformanceMode.Fixed(design.hazePerformanceMode),
-    ) {
-        val context = LocalContext.current
-        val colorScheme = when (design.colorStyle) {
-            ColorStyle.Custom -> {
-                rememberDynamicColorScheme(
-                    seedColor = design.overrideMaterialColor,
-                    isDark = darkTheme,
-                    contrastLevel = design.contrastLevel,
-                    isAmoled = design.amoledMode,
-                    style = design.paletteStyle,
-                )
-            }
-            ColorStyle.Default -> if (darkTheme) DefaultDarkColorScheme else DefaultLightColorScheme
-            ColorStyle.Wallpaper -> if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    val themeBody: @Composable () -> Unit = {
+        val typography = when (fontSettings.fontFamilyOption) {
+            FontFamilyOption.SystemDefault -> Typography()
+            FontFamilyOption.RobotoFlex -> RobotoFlexTypography
+            FontFamilyOption.RobotoFlexExpressive -> RobotoFlexExpressiveTypography
+            FontFamilyOption.Inter -> InterTypography
         }
 
-        MaterialExpressiveTheme(
-            colorScheme = colorScheme,
-            motionScheme = MotionScheme.expressive(),
-            typography = typography
+        CompositionLocalProvider(
+            LocalDesign provides design,
+            LocalAccessibilitySettings provides accessibilitySettings,
+            LocalIcons provides when (design.iconStyle) {
+                IconStyle.Material -> MaterialIcons
+                IconStyle.Apple -> AppleIcons
+            },
+            LocalGlassAccessibilitySettings provides GlassAccessibilitySettings(
+                reduceTransparency = accessibilitySettings.reduceTransparency,
+                increaseContrast = accessibilitySettings.increaseContrast,
+                showBorders = accessibilitySettings.showBorders,
+            ),
+            LocalHazePerformanceMode provides HazePerformanceMode.Fixed(design.hazePerformanceMode),
         ) {
-            val containerColor = if (design.colorStyle == ColorStyle.Custom) MaterialTheme.colorScheme.surface.copy(0.3f) else MaterialTheme.colorScheme.surfaceContainer.copy(0.3f)
-
-            val hazeBlurStyle = when(design.hazeBlurStyle) {
-                LibrePodsHazeBlurStyle.UltraThin -> HazeMaterials.ultraThin(containerColor).then {
-                    progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+            val context = LocalContext.current
+            val colorScheme = when {
+                design.colorStyle == ColorStyle.Custom -> {
+                    rememberDynamicColorScheme(
+                        seedColor = design.overrideMaterialColor,
+                        isDark = darkTheme,
+                        contrastLevel = design.contrastLevel,
+                        isAmoled = design.amoledMode,
+                        style = design.paletteStyle,
+                    )
                 }
-                LibrePodsHazeBlurStyle.Thin -> HazeMaterials.thin(containerColor).then {
-                    progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+                design.colorStyle == ColorStyle.Wallpaper -> {
+                    if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
                 }
-                LibrePodsHazeBlurStyle.Regular -> HazeMaterials.regular(containerColor).then {
-                    progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+                isCoui -> {
+                    val c = COUITheme.colorScheme
+                    if (darkTheme) {
+                        darkColorScheme(
+                            background = c.backgroundWithCard,
+                            onBackground = c.labelPrimary,
+                            surface = c.backgroundWithCard,
+                            surfaceContainer = c.backgroundWithCard,
+                            onSurface = c.labelPrimary,
+                            onSurfaceVariant = c.labelSecondary,
+                            surfaceDim = c.divider,
+                            primary = c.primary,
+                            onPrimary = c.onPrimary,
+                            primaryContainer = c.secondary,
+                            onPrimaryContainer = c.primaryText,
+                            secondary = c.primary,
+                            secondaryContainer = c.secondary,
+                            onSecondaryContainer = c.primaryText,
+                            tertiary = c.orange,
+                            error = c.error,
+                            onError = c.onError,
+                            outlineVariant = c.divider,
+                            scrim = Color(0x8C000000),
+                            surfaceContainerLow = c.container4,
+                            surfaceContainerHigh = Color(0xFF1F1F21),
+                            surfaceContainerHighest = c.container12
+                        )
+                    } else {
+                        lightColorScheme(
+                            background = c.backgroundWithCard,
+                            onBackground = c.labelPrimary,
+                            surface = c.backgroundWithCard,
+                            surfaceContainer = c.backgroundWithCard,
+                            onSurface = c.labelPrimary,
+                            onSurfaceVariant = c.labelSecondary,
+                            surfaceDim = c.divider,
+                            primary = c.primary,
+                            onPrimary = c.onPrimary,
+                            primaryContainer = c.secondary,
+                            onPrimaryContainer = c.primaryText,
+                            secondary = c.primary,
+                            secondaryContainer = c.secondary,
+                            onSecondaryContainer = c.primaryText,
+                            tertiary = c.orange,
+                            error = c.error,
+                            onError = c.onError,
+                            outlineVariant = c.divider,
+                            scrim = Color(0x8C000000),
+                            surfaceContainerLow = c.container4,
+                            surfaceContainerHigh = Color(0xFFFFFFFF),
+                            surfaceContainerHighest = c.container12
+                        )
+                    }
                 }
-                LibrePodsHazeBlurStyle.Thick -> HazeMaterials.thick(containerColor).then {
-                    progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
-                }
-                LibrePodsHazeBlurStyle.UltraThick -> HazeMaterials.ultraThick(containerColor).then {
-                    progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
-                }
-                LibrePodsHazeBlurStyle.Custom -> HazeBlurDefaults.style.then {
-                    backgroundColor(containerColor)
-                    blurRadius(design.hazeBlurRadius)
-                    noiseFactor(design.hazeNoiseFactor)
-                    alpha(design.alpha)
-                    progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
-                }
+                else -> if (darkTheme) DefaultDarkColorScheme else DefaultLightColorScheme
             }
 
-            CompositionLocalProvider(
-                LocalHazeBlurStyle provides hazeBlurStyle,
+            MaterialExpressiveTheme(
+                colorScheme = colorScheme,
+                motionScheme = MotionScheme.expressive(),
+                typography = typography
             ) {
-                content()
+                val containerColor = if (design.colorStyle == ColorStyle.Custom) MaterialTheme.colorScheme.surface.copy(0.3f) else MaterialTheme.colorScheme.surfaceContainer.copy(0.3f)
+
+                val hazeBlurStyle = when (design.hazeBlurStyle) {
+                    LibrePodsHazeBlurStyle.UltraThin -> HazeMaterials.ultraThin(containerColor).then {
+                        progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+                    }
+                    LibrePodsHazeBlurStyle.Thin -> HazeMaterials.thin(containerColor).then {
+                        progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+                    }
+                    LibrePodsHazeBlurStyle.Regular -> HazeMaterials.regular(containerColor).then {
+                        progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+                    }
+                    LibrePodsHazeBlurStyle.Thick -> HazeMaterials.thick(containerColor).then {
+                        progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+                    }
+                    LibrePodsHazeBlurStyle.UltraThick -> HazeMaterials.ultraThick(containerColor).then {
+                        progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+                    }
+                    LibrePodsHazeBlurStyle.Custom -> HazeBlurDefaults.style.then {
+                        backgroundColor(containerColor)
+                        blurRadius(design.hazeBlurRadius)
+                        noiseFactor(design.hazeNoiseFactor)
+                        alpha(design.alpha)
+                        progressive(if (design.progressiveBlurEnabled) HazeProgressive.verticalGradient(startIntensity = 1f, endIntensity = 0f) else null)
+                    }
+                }
+
+                CompositionLocalProvider(
+                    LocalHazeBlurStyle provides hazeBlurStyle,
+                ) {
+                    content()
+                }
             }
         }
+    }
+
+    if (isCoui) {
+        COUITheme(controller = couiController, content = themeBody)
+    } else {
+        themeBody()
     }
 }

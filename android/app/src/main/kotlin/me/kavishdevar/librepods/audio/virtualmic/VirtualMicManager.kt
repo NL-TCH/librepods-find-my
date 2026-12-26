@@ -207,7 +207,9 @@ class VirtualMicManager(private val context: Context, private val scope: Corouti
     private suspend fun evaluate() {
         val dev = device ?: return
         val prefsAvailable = prefs.isAvailable()
-        val enabled = prefsAvailable && prefs.getBoolean(VirtualMicPrefs.KEY_ENABLED, false)
+        val enabled = prefsAvailable &&
+            prefs.getBoolean("vendor_id_hook", false) &&
+            prefs.getBoolean(VirtualMicPrefs.KEY_ENABLED, false)
         val connected = dev.connectionState.value == ConnectionState.CONNECTED
 
         if (!connected) {
@@ -249,7 +251,9 @@ class VirtualMicManager(private val context: Context, private val scope: Corouti
             val stillConnected = dev.connectionState.value == ConnectionState.CONNECTED
             val stillRecording = dev.state.value.recordingState.isRecording
             if (stillRecording) lastRecordingSeen = settledAt
-            want = device === dev && prefs.getBoolean(VirtualMicPrefs.KEY_ENABLED, false) &&
+            want = device === dev &&
+                prefs.getBoolean("vendor_id_hook", false) &&
+                prefs.getBoolean(VirtualMicPrefs.KEY_ENABLED, false) &&
                 stillConnected &&
                 !stillRecording &&
                 settledAt - lastRecordingSeen > 4000 &&

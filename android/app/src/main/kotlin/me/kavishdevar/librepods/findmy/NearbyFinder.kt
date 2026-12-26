@@ -94,6 +94,7 @@ enum class NearbySignalSource(val label: String) {
     FINDMY_DULT("FindMy DULT 0xFCB2"),
     CONTINUITY_0X07_CASE("Continuity 0x07 (Case)"),
     CONTINUITY_0X07_BUDS("Continuity 0x07 (Buds)"),
+    CONTINUITY_0X07_MODEL("Continuity 0x07 (Model fallback)"),
     CONTINUITY_RPA("Continuity (IRK RPA)"),
     CONNECTED_RSSI("Connected RSSI")
 }
@@ -122,6 +123,7 @@ data class NearbyFinderState(
     val hasScanPermission: Boolean = true,
     val hasConnectPermission: Boolean = true,
     val hasBeaconKeys: Boolean = false,
+    val hasLocalMagicKeys: Boolean = false,
     val derivedMacCount: Int = 0,
     val loadedRecordSummary: String = "",
     val unmatchedDultSummary: String = "",
@@ -189,6 +191,9 @@ class NearbyFinder(context: Context) {
         private const val GATT_CONNECT_TIMEOUT_MS = 4_000L
         private const val GATT_RECONNECT_COOLDOWN_MS = 30_000L
         private const val GATT_FALLBACK_AFTER_MS = 8_000L
+        private const val GATT_FALLBACK_NO_KEYS_MS = 1_500L
+        private const val OWNER_KEEP_ALIVE_PREFS = "owner_keep_alive_prefs"
+        private const val KEY_ENC_KEY_HEX = "persisted_enc_key_hex"
 
         /**
          * Schnelle, direkte EMA-Glättung ohne Median-Totzeit:
@@ -266,6 +271,8 @@ class NearbyFinder(context: Context) {
     private var scanning = false
     @Volatile
     private var batchScanning = false
+    @Volatile
+    private var externalScanLeaseHeld = false
     private var batchFlushJob: Job? = null
     @Volatile
     private var lastScanPacketElapsedMs = 0L
@@ -406,6 +413,10 @@ class NearbyFinder(context: Context) {
 
         // BLE-Scan SOFORT starten (0 ms Verzögerung), während Keys parallel aus Cache/Ratchet geladen werden
         me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.addCaseAdvListener(bleManagerCaseListener)
+        if (!externalScanLeaseHeld) {
+            externalScanLeaseHeld = true
+            me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.setExternalHighSpeedScanActive(true)
+        }
         startBleScan(adapter, unfiltered = false)
         startTicker(newScope)
         startKeyRefreshLoop(newScope)
@@ -425,6 +436,10 @@ class NearbyFinder(context: Context) {
         started = false
         me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.removeCaseAdvListener(bleManagerCaseListener)
         stopBleScans(bluetoothManager?.adapter)
+        if (externalScanLeaseHeld) {
+            externalScanLeaseHeld = false
+            me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.setExternalHighSpeedScanActive(false)
+        }
         closeRssiGatt()
         lastScanPacketElapsedMs = 0L
         lastScanStartElapsedMs = 0L
@@ -1206,6 +1221,11 @@ class NearbyFinder(context: Context) {
                 }
 
                 val nowElapsed = SystemClock.elapsedRealtime()
+                val fallbackWaitMs = if (_state.value.hasBeaconKeys) {
+                    GATT_FALLBACK_AFTER_MS
+                } else {
+                    GATT_FALLBACK_NO_KEYS_MS
+                }
                 val budsNeedFallback = listOf(NearbyTargetKind.LEFT_BUD, NearbyTargetKind.RIGHT_BUD)
                     .any { kind ->
                         val tracker = trackers[kind]!!
@@ -1214,7 +1234,7 @@ class NearbyFinder(context: Context) {
                         } else {
                             nowElapsed - tracker.lastPacketElapsedMs
                         }
-                        elapsed > GATT_FALLBACK_AFTER_MS ||
+                        elapsed > fallbackWaitMs ||
                             tracker.lastSource == NearbySignalSource.CONNECTED_RSSI
                     }
 
@@ -1559,7 +1579,7 @@ class NearbyFinder(context: Context) {
 
         // 1) Verschlüsseltes Case-Advertisement (0x07, Subtyp 0x06, >= 17 Byte)
         if (len >= 17 && mfg[payloadStart] == 0x06.toByte()) {
-            val encKey = magicKeys[MagicKeyType.ENC_KEY] ?: return
+            val encKey = resolveEncKey(device) ?: return
             val encrypted = mfg.copyOfRange(payloadStart + 1, payloadStart + 17)
             val pt = FindMyBeaconMatcher.decryptBlock(encrypted, encKey)
             if (pt != null && decryptsAsValidCasePacket(encrypted, encKey)) {
@@ -1580,22 +1600,78 @@ class NearbyFinder(context: Context) {
             return
         }
 
+        val tlvEnd = payloadStart + len
+
         // 2) Proximity-Pairing-Advertisement der Buds via IRK-RPA-Check
-        if (!isVerifiedDeviceRpa(macUpper, device)) return
+        if (!isVerifiedDeviceRpa(macUpper, device)) {
+            // Non-iCloud / No-IRK Fallback: Wenn weder Find-My-Keys noch ein lokaler IRK vorliegen,
+            // matche unverschlüsselte Continuity-0x07-Proximity-Pakete anhand der 2-Byte-Modell-ID
+            // des gekoppelten AppleDevice (erlaubt RSSI-Ortung komplett ohne iCloud & ohne Magic-Keys).
+            val hasIrk = magicKeys[MagicKeyType.IRK] != null
+            if (!_state.value.hasBeaconKeys &&
+                !hasIrk &&
+                len >= 25 &&
+                tlvEnd <= mfg.size &&
+                (mfg[payloadStart].toInt() and 0xFF) == 0x01
+            ) {
+                val advModelId = ((mfg[tlvStart + 3].toInt() and 0xFF) shl 8) or
+                    (mfg[tlvStart + 4].toInt() and 0xFF)
+                val pairedModel = device.metadata.value.model
+                if (proximityModelMatches(advModelId, pairedModel)) {
+                    val statusByte = mfg[tlvStart + 5].toInt() and 0xFF
+                    val lidByte = mfg[tlvStart + 8].toInt() and 0xFF
+                    val primaryLeft = ((statusByte shr 5) and 0x01) == 1
+                    val thisInCase = ((statusByte shr 6) and 0x01) == 1
+                    val lidBitOpen = ((lidByte shr 3) and 0x01) == 0
+                    val detectedPrimary = if (primaryLeft) NearbyTargetKind.LEFT_BUD else NearbyTargetKind.RIGHT_BUD
+                    val modelTag = "Model 0x%04X (no iCloud)".format(advModelId)
+
+                    assignBudFallbackRssi(
+                        device = device,
+                        rssi = rssi,
+                        macUpper = macUpper,
+                        source = NearbySignalSource.CONTINUITY_0X07_MODEL,
+                        preferredPrimary = detectedPrimary,
+                        customRoleNote = modelTag
+                    )
+                    if (lidBitOpen && thisInCase) {
+                        val caseTracker = trackers[NearbyTargetKind.CASE]
+                        val caseFresh = caseTracker != null &&
+                            caseTracker.lastPacketElapsedMs > 0L &&
+                            caseTracker.lastSource != NearbySignalSource.CONTINUITY_0X07_MODEL &&
+                            (nowElapsed - caseTracker.lastPacketElapsedMs) < FALLBACK_GRACE_MS
+                        if (!caseFresh) {
+                            recordSample(
+                                kind = NearbyTargetKind.CASE,
+                                rssi = rssi,
+                                source = NearbySignalSource.CONTINUITY_0X07_MODEL,
+                                mac = macUpper,
+                                ratchetInfo = "$modelTag (Open Case)",
+                                isFindMy = false
+                            )
+                        }
+                    }
+                }
+            }
+            return
+        }
         lastVerifiedBudRpa = macUpper
 
         var detectedPrimary: NearbyTargetKind? = null
-        val tlvEnd = payloadStart + len
+        var openCaseFromProximity = false
         if (len >= 25 && tlvEnd <= mfg.size) {
             val statusByte = mfg[tlvStart + 5].toInt() and 0xFF
+            val lidByte = mfg[tlvStart + 8].toInt() and 0xFF
             val primaryLeft = ((statusByte shr 5) and 0x01) == 1
             val thisInCase = ((statusByte shr 6) and 0x01) == 1
+            val lidBitOpen = ((lidByte shr 3) and 0x01) == 0
             val xorFactor = primaryLeft xor thisInCase
             val isLeftInEar = if (xorFactor) (statusByte and 0x08) != 0 else (statusByte and 0x02) != 0
             val isRightInEar = if (xorFactor) (statusByte and 0x02) != 0 else (statusByte and 0x08) != 0
             detectedPrimary = if (primaryLeft) NearbyTargetKind.LEFT_BUD else NearbyTargetKind.RIGHT_BUD
+            openCaseFromProximity = lidBitOpen && (thisInCase || !isLeftInEar || !isRightInEar)
 
-            val encKey = magicKeys[MagicKeyType.ENC_KEY]
+            val encKey = resolveEncKey(device)
             if (encKey != null) {
                 val pt = decryptBlock(mfg.copyOfRange(tlvEnd - 16, tlvEnd), encKey)
                 if (pt != null && pt.size == 16) {
@@ -1619,6 +1695,27 @@ class NearbyFinder(context: Context) {
             source = NearbySignalSource.CONTINUITY_0X07_BUDS,
             preferredPrimary = detectedPrimary
         )
+
+        // Im Non-iCloud-Modus: Wenn der Case-Deckel offen ist und kein frischer 0x07 0x06 Case-Beacon
+        // vorliegt, liefert das IRK-verifizierte 0x07-Paket der Buds im Case direkt den Case-RSSI.
+        if (!_state.value.hasBeaconKeys && openCaseFromProximity) {
+            val caseTracker = trackers[NearbyTargetKind.CASE]
+            val hasFresherCase = caseTracker != null &&
+                caseTracker.lastPacketElapsedMs > 0L &&
+                (caseTracker.lastSource == NearbySignalSource.CONTINUITY_0X07_CASE &&
+                    caseTracker.lastRatchetInfo != "IRK 0x07 (Open Case)") &&
+                (nowElapsed - caseTracker.lastPacketElapsedMs) < FALLBACK_GRACE_MS
+            if (!hasFresherCase) {
+                recordSample(
+                    kind = NearbyTargetKind.CASE,
+                    rssi = rssi,
+                    source = NearbySignalSource.CONTINUITY_0X07_CASE,
+                    mac = macUpper,
+                    ratchetInfo = "IRK 0x07 (Open Case)",
+                    isFindMy = false
+                )
+            }
+        }
     }
 
     private fun handleGenericIrkFallback(macUpper: String, rssi: Int) {
@@ -1639,7 +1736,8 @@ class NearbyFinder(context: Context) {
         rssi: Int,
         macUpper: String,
         source: NearbySignalSource,
-        preferredPrimary: NearbyTargetKind?
+        preferredPrimary: NearbyTargetKind?,
+        customRoleNote: String? = null
     ) {
         val nowElapsed = SystemClock.elapsedRealtime()
         val primary = preferredPrimary ?: if (device.state.value.primaryComponent == DeviceComponent.RIGHT) {
@@ -1655,7 +1753,7 @@ class NearbyFinder(context: Context) {
             val findMyFresh = tracker.lastFindMyElapsedMs > 0L &&
                 (nowElapsed - tracker.lastFindMyElapsedMs) < FALLBACK_GRACE_MS
             if (!findMyFresh) {
-                val roleNote = if (kind == primary) "IRK RPA (Primary)" else "IRK RPA (Active)"
+                val roleNote = customRoleNote ?: if (kind == primary) "IRK RPA (Primary)" else "IRK RPA (Active)"
                 recordSample(
                     kind = kind,
                     rssi = rssi,
@@ -1665,6 +1763,45 @@ class NearbyFinder(context: Context) {
                     isFindMy = false
                 )
             }
+        }
+    }
+
+    private fun resolveEncKey(device: AppleDevice): ByteArray? {
+        device.state.value.magicKeys[MagicKeyType.ENC_KEY]
+            ?.takeIf { it.size == 16 }
+            ?.let { return it }
+        val hex = appContext.getSharedPreferences(OWNER_KEEP_ALIVE_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_ENC_KEY_HEX, null)
+            ?.takeIf { it.length == 32 }
+            ?: return null
+        return runCatching {
+            ByteArray(16) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        }.getOrNull()
+    }
+
+    private fun proximityModelMatches(
+        advModelId: Int,
+        pairedModel: me.kavishdevar.librepods.core.devices.AirPodsModel
+    ): Boolean {
+        if (advModelId == 0) return false
+        val mapped = when (advModelId) {
+            0x0220 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_1
+            0x0F20 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_2
+            0x1320 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_3
+            0x1920 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_4
+            0x1B20 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_4_ANC
+            0x0E20 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_PRO_1
+            0x1420 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_PRO_2_LIGHTNING
+            0x2420 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_PRO_2_USBC
+            0x2720 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_PRO_3
+            0x0A20 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_MAX_LIGHTNING
+            0x1F20 -> me.kavishdevar.librepods.core.devices.AirPodsModel.AIRPODS_MAX_USBC
+            else -> me.kavishdevar.librepods.core.devices.AirPodsModel.fromProximityModelId(advModelId)
+        }
+        return if (pairedModel != me.kavishdevar.librepods.core.devices.AirPodsModel.UNKNOWN) {
+            mapped == pairedModel
+        } else {
+            mapped != me.kavishdevar.librepods.core.devices.AirPodsModel.UNKNOWN
         }
     }
 
@@ -1837,10 +1974,13 @@ class NearbyFinder(context: Context) {
             }
         }
 
+        val hasLocalKeys = device != null &&
+            (device.state.value.magicKeys[MagicKeyType.IRK] != null || resolveEncKey(device) != null)
         _state.value = _state.value.copy(
             bluetoothEnabled = bluetoothManager?.adapter?.isEnabled == true,
             hasScanPermission = hasScanPermission(),
             hasConnectPermission = hasConnectPermission(),
+            hasLocalMagicKeys = hasLocalKeys,
             activeDeviceName = deviceName,
             activeDeviceConnected = deviceConnected,
             unmatchedDultSummary = unmatchedStr,

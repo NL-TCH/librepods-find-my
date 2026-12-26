@@ -162,6 +162,7 @@ fun ColorOsFindMyGateway(onClose: () -> Unit) {
     val context = LocalContext.current
     val keys = remember(context) { FindMyKeyVault(context) }
     var hasKeys by remember { mutableStateOf(keys.exists()) }
+    var openNearbyWithoutIcloud by remember { mutableStateOf(false) }
 
     if (hasKeys) {
         ColorOsFindMyMapScreen(
@@ -171,16 +172,42 @@ fun ColorOsFindMyGateway(onClose: () -> Unit) {
         return
     }
 
+    if (openNearbyWithoutIcloud) {
+        BackHandler { openNearbyWithoutIcloud = false }
+        val caseBmp = remember(context) {
+            runCatching { BitmapFactory.decodeResource(context.resources, coreR.drawable.img_airpods_pro_3_case) }.getOrNull()
+        }
+        val budsBmp = remember(context) {
+            runCatching { BitmapFactory.decodeResource(context.resources, coreR.drawable.img_airpods_pro_3_buds) }.getOrNull()
+        }
+        val leftBmp = remember(budsBmp) {
+            budsBmp?.let { runCatching { Bitmap.createBitmap(it, 0, 0, it.width / 2, it.height) }.getOrNull() }
+        }
+        val rightBmp = remember(budsBmp) {
+            budsBmp?.let { runCatching { Bitmap.createBitmap(it, it.width / 2, 0, it.width - it.width / 2, it.height) }.getOrNull() }
+        }
+        ColorOsFindMyNearbyScreen(
+            initialTarget = NearbyTargetKind.CASE,
+            caseBmp = caseBmp,
+            leftBmp = leftBmp,
+            rightBmp = rightBmp,
+            onClose = { openNearbyWithoutIcloud = false }
+        )
+        return
+    }
+
     ColorOsFindMyLoginScreen(
         onBack = onClose,
-        onKeysRecovered = { hasKeys = true }
+        onKeysRecovered = { hasKeys = true },
+        onOpenNearbyWithoutIcloud = { openNearbyWithoutIcloud = true }
     )
 }
 
 @Composable
 private fun ColorOsFindMyLoginScreen(
     onBack: () -> Unit,
-    onKeysRecovered: () -> Unit
+    onKeysRecovered: () -> Unit,
+    onOpenNearbyWithoutIcloud: () -> Unit
 ) {
     val context = LocalContext.current
     val importer = remember(context) { PythonFindMyCloudImporter(context) }
@@ -274,6 +301,39 @@ private fun ColorOsFindMyLoginScreen(
                                 color = if (statusIsError) Color.White else colors.labelPrimary
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        item(key = "nearby_no_icloud_card") {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 14.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Find Nearby without iCloud",
+                        style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.labelPrimary
+                    )
+                    Text(
+                        text = "Locate your earbuds and open Charging Case using local Bluetooth signal strength (RSSI) and play Bud sounds without signing in.",
+                        style = COUITheme.textStyles.bodyS,
+                        color = colors.labelSecondary
+                    )
+                    Button(
+                        onClick = onOpenNearbyWithoutIcloud,
+                        enabled = !busy,
+                        colors = ButtonDefaults.buttonColorsPrimary(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Open Find Nearby")
                     }
                 }
             }
@@ -1482,10 +1542,10 @@ private fun ColorOsFindMyNearbyScreen(
 
     CouiPage(
         title = "Find Nearby",
-        subtitle = if (state.isScanning) {
-            "BLE scan active · ${state.derivedMacCount} target MACs"
-        } else {
-            "Scan paused"
+        subtitle = when {
+            !state.isScanning -> "Scan paused"
+            state.hasBeaconKeys -> "BLE scan active · ${state.derivedMacCount} target MACs"
+            else -> "Local Bluetooth fallback (no iCloud)"
         },
         onBack = {
             budSoundPlayer.stop()
@@ -1494,6 +1554,37 @@ private fun ColorOsFindMyNearbyScreen(
         },
         topBarStyle = CouiTopBarStyle.Large,
     ) {
+        if (!state.hasBeaconKeys && state.bluetoothEnabled && state.hasScanPermission) {
+            item(key = "no_icloud_info") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 14.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Local Bluetooth Mode (No iCloud)",
+                            style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.labelPrimary
+                        )
+                        Text(
+                            text = if (state.hasLocalMagicKeys) {
+                                "Using local Continuity (IRK / ENC_KEY) & connected RSSI fallback. Earbuds, open Charging Case, and Bud sounds work without iCloud; closed-Case Find My beacons require iCloud sign-in."
+                            } else {
+                                "Using local Bluetooth model-ID & connected RSSI fallback. Earbuds, open Charging Case, and Bud sounds work without iCloud; closed-Case Find My beacons require iCloud sign-in."
+                            },
+                            style = COUITheme.textStyles.bodyS,
+                            color = colors.labelSecondary
+                        )
+                    }
+                }
+            }
+        }
+
         if (!state.bluetoothEnabled) {
             item(key = "bt_off") {
                 CouiCardSection {

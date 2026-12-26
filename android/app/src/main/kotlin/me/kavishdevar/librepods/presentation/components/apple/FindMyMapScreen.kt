@@ -675,8 +675,9 @@ fun FindMyMapScreen(
                     )
                 }
 
-                // Owner Keep-Alive & BLE Case Battery diagnostics (Debug Mode only)
-                if (LocalDebugMode.current) {
+                // Owner Keep-Alive & BLE Case Battery diagnostics (Debug Mode + Act as an Apple device only)
+                val vendorIdHook by me.kavishdevar.librepods.utils.XposedState.vendorIdHookFlow.collectAsState()
+                if (LocalDebugMode.current && vendorIdHook) {
                     OwnerKeepAliveSection()
                 }
 

@@ -127,6 +127,58 @@ fun StyledConfirmationDialog(
                     }
                 }
             }
+            DesignSystem.COUI -> {
+                val couiColors = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme
+                BasicAlertDialog(
+                    onDismissRequest = onDismiss,
+                    properties = DialogProperties(
+                        dismissOnBackPress = true,
+                        dismissOnClickOutside = true
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(28.dp))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = title,
+                            style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.headlineXS,
+                            color = couiColors.labelPrimary
+                        )
+                        Text(
+                            text = message,
+                            style = io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyS,
+                            color = couiColors.labelSecondary
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            io.github.suqi8.coui.kmp.basic.Button(
+                                onClick = onDismiss,
+                                modifier = Modifier.weight(1f).height(44.dp),
+                                colors = io.github.suqi8.coui.kmp.basic.ButtonDefaults.buttonColors(
+                                    color = couiColors.container8,
+                                    contentColor = couiColors.labelPrimary
+                                )
+                            ) {
+                                Text(text = dismissText, color = couiColors.labelPrimary)
+                            }
+                            io.github.suqi8.coui.kmp.basic.Button(
+                                onClick = onConfirm,
+                                modifier = Modifier.weight(1f).height(44.dp),
+                                colors = io.github.suqi8.coui.kmp.basic.ButtonDefaults.buttonColorsPrimary()
+                            ) {
+                                Text(text = confirmText, color = couiColors.onPrimary)
+                            }
+                        }
+                    }
+                }
+            }
             DesignSystem.Apple -> {
                 Box(
                     modifier = Modifier.fillMaxSize(),

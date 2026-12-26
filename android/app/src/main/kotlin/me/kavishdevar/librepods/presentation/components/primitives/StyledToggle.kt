@@ -85,26 +85,40 @@ fun StyledToggle(
 ) {
     val design = LocalDesign.current
     val m3eEnabled = design.system == DesignSystem.Material
+    val isCoui = design.system == DesignSystem.COUI
+    val cornerRadius = when {
+        isCoui -> 20.dp
+        m3eEnabled -> if (header) 64.dp else 16.dp
+        else -> 28.dp
+    }
 
-    Column(modifier = Modifier.padding(vertical = 12.dp)) {
+    Column(modifier = Modifier.padding(vertical = if (isCoui) 8.dp else 12.dp)) {
         title?.let {
             Text(
                 text = it,
-                color = if (m3eEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.sectionHeader,
-                style = MaterialTheme.typography.bodyMediumEmphasized,
+                color = when {
+                    m3eEnabled -> MaterialTheme.colorScheme.primary
+                    isCoui -> io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.labelSecondary
+                    else -> MaterialTheme.colorScheme.sectionHeader
+                },
+                style = if (isCoui) io.github.suqi8.coui.kmp.theme.COUITheme.textStyles.bodyS else MaterialTheme.typography.bodyMediumEmphasized,
                 modifier = Modifier
                     .padding(horizontal = 16.dp)
-                    .padding(top = 4.dp, bottom = if (m3eEnabled) 12.dp else 4.dp)
+                    .padding(top = 4.dp, bottom = if (m3eEnabled) 12.dp else if (isCoui) 8.dp else 4.dp)
             )
         }
         Column(
             modifier = modifier
                 .fillMaxWidth()
                 .background(
-                    if (m3eEnabled) if (header) MaterialTheme.colorScheme.primaryContainer else Color.Transparent else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    RoundedCornerShape(if (m3eEnabled) (if (header) 64.dp else 16.dp) else 28.dp)
+                    when {
+                        m3eEnabled -> if (header) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                        isCoui -> if (header) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
+                        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    RoundedCornerShape(cornerRadius)
                 )
-                .clip(RoundedCornerShape(if (m3eEnabled) (if (header) 64.dp else 16.dp) else 28.dp))
+                .clip(RoundedCornerShape(cornerRadius))
         ) {
             if (m3eEnabled) {
                 StyledToggleContent(
@@ -349,12 +363,13 @@ private fun StyledToggleContent(
                     backgroundColor = colors.containerColor
                 )
             }
-            if (index+1 != count) {
+            if (index + 1 != count) {
+                val isCoui = design.system == DesignSystem.COUI
                 HorizontalDivider(
-                    thickness = 1.dp,
-                    color = Color(0x40888888),
+                    thickness = if (isCoui) 0.5.dp else 1.dp,
+                    color = if (isCoui) io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme.divider else Color(0x40888888),
                     modifier = Modifier
-                        .padding(start = 12.dp,end = 12.dp)
+                        .padding(horizontal = if (isCoui) 18.dp else 12.dp)
                 )
             }
         }

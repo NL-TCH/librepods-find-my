@@ -289,7 +289,11 @@ fun AppSettingsScreen(
                 }
                 StyledList(
                     title = stringResource(R.string.coloros_integration_title),
-                    description = stringResource(R.string.coloros_integration_description)
+                    description = if (state.vendorIdHook) {
+                        stringResource(R.string.coloros_integration_description)
+                    } else {
+                        "Uses the ColorOS 17 AirPods UI, bottom popup, and automatic Bluetooth (i) redirect via Accessibility without Root."
+                    }
                 ) {
                     styledToggle(
                         label = stringResource(R.string.coloros_integration_toggle),
@@ -300,26 +304,28 @@ fun AppSettingsScreen(
                             me.kavishdevar.librepods.utils.SettingsSavedToast.show(context)
                         }
                     )
-                    styledToggle(
-                        label = stringResource(R.string.hide_launcher_icon_toggle),
-                        description = stringResource(R.string.hide_launcher_icon_description),
-                        checked = hideLauncherIcon,
-                        onCheckedChange = { hide ->
-                            hideLauncherIcon = hide
-                            me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs
-                                .setHideLauncherIcon(context, hide)
-                            context.packageManager.setComponentEnabledSetting(
-                                launcherAlias,
-                                if (hide) {
-                                    android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-                                } else {
-                                    android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                                },
-                                android.content.pm.PackageManager.DONT_KILL_APP
-                            )
-                            me.kavishdevar.librepods.utils.SettingsSavedToast.show(context)
-                        }
-                    )
+                    if (state.vendorIdHook) {
+                        styledToggle(
+                            label = stringResource(R.string.hide_launcher_icon_toggle),
+                            description = stringResource(R.string.hide_launcher_icon_description),
+                            checked = hideLauncherIcon,
+                            onCheckedChange = { hide ->
+                                hideLauncherIcon = hide
+                                me.kavishdevar.librepods.xposed.coloros.ColorOsIntegrationPrefs
+                                    .setHideLauncherIcon(context, hide)
+                                context.packageManager.setComponentEnabledSetting(
+                                    launcherAlias,
+                                    if (hide) {
+                                        android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                                    } else {
+                                        android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                                    },
+                                    android.content.pm.PackageManager.DONT_KILL_APP
+                                )
+                                me.kavishdevar.librepods.utils.SettingsSavedToast.show(context)
+                            }
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
@@ -348,10 +354,96 @@ fun AppSettingsScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            val shizukuStatus by me.kavishdevar.librepods.core.privileged.PrivilegedShell
+                .status
+                .collectAsState()
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    me.kavishdevar.librepods.core.privileged.PrivilegedShell.refreshStatus(checkRoot = true)
+                }
+            }
+            androidx.compose.runtime.DisposableEffect(context) {
+                val reqCode = 5002
+                val listener = rikka.shizuku.Shizuku.OnRequestPermissionResultListener { code, grantResult ->
+                    if (code != reqCode) return@OnRequestPermissionResultListener
+                    me.kavishdevar.librepods.core.privileged.PrivilegedShell.refreshStatus(checkRoot = false)
+                    if (grantResult == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        Thread {
+                            me.kavishdevar.librepods.core.privileged.PrivilegedShell.grantPermission(
+                                context,
+                                android.Manifest.permission.WRITE_SECURE_SETTINGS
+                            )
+                        }.start()
+                        Toast.makeText(context, "Shizuku authorized", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.shizuku_permission_denied),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                runCatching {
+                    rikka.shizuku.Shizuku.addRequestPermissionResultListener(
+                        listener,
+                        android.os.Handler(android.os.Looper.getMainLooper())
+                    )
+                }
+                onDispose {
+                    runCatching {
+                        rikka.shizuku.Shizuku.removeRequestPermissionResultListener(listener)
+                    }
+                }
+            }
+
             StyledList(
                 title = stringResource(R.string.advanced_options),
                 description = stringResource(R.string.do_not_change)
             ) {
+                val shizukuSummary = when {
+                    shizukuStatus.shizukuRunning && shizukuStatus.shizukuAuthorized ->
+                        "Active (preferred over Root)"
+                    shizukuStatus.shizukuRunning ->
+                        "Running · Tap to authorize"
+                    shizukuStatus.rootAvailable ->
+                        "Not running · Using Root fallback"
+                    else ->
+                        "Not running · Start Shizuku for non-root features"
+                }
+                styledListItem(
+                    contentText = "Shizuku",
+                    supportingText = shizukuSummary,
+                    orientation = StyledListItemOrientation.Vertical,
+                    onClick = {
+                        when {
+                            !me.kavishdevar.librepods.core.privileged.PrivilegedShell.isShizukuRunning() -> {
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.shizuku_not_running),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                            !me.kavishdevar.librepods.core.privileged.PrivilegedShell.hasShizukuPermission() -> {
+                                me.kavishdevar.librepods.core.privileged.PrivilegedShell
+                                    .requestShizukuPermission(5002)
+                            }
+                            else -> {
+                                Thread {
+                                    me.kavishdevar.librepods.core.privileged.PrivilegedShell.grantPermission(
+                                        context,
+                                        android.Manifest.permission.WRITE_SECURE_SETTINGS
+                                    )
+                                }.start()
+                                Toast.makeText(
+                                    context,
+                                    "Shizuku is active (preferred over Root)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                )
+
                 if (XposedState.isAvailable && XposedState.bluetoothScopeEnabled) {
                     val restartBluetoothText =
                         stringResource(R.string.found_offset_restart_bluetooth)

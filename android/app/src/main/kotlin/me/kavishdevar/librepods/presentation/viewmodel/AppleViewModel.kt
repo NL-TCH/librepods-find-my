@@ -27,6 +27,7 @@ import me.kavishdevar.librepods.database.app.AppStateEntity
 import me.kavishdevar.librepods.repository.AppDataRepository
 import me.kavishdevar.librepods.repository.HeartRateRepository
 import me.kavishdevar.librepods.repository.RecordingRepository
+import me.kavishdevar.librepods.utils.XposedState
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
@@ -116,7 +117,15 @@ class AppleViewModel(
         Pair(appState, appSettings)
     }
 
-    val uiState = combine(
+    private val xposedPrefs = combine(
+        XposedState.vendorIdHookFlow,
+        XposedState.virtualMicFlow,
+        XposedState.virtualMicSpoofModeFlow
+    ) { vendorIdHook, virtualMic, virtualMicSpoofMode ->
+        Triple(vendorIdHook, virtualMic, virtualMicSpoofMode)
+    }
+
+    private val baseUiState = combine(
         deviceDetails,
         appData,
         billingManager.provider.isPremium,
@@ -124,29 +133,30 @@ class AppleViewModel(
         _heartRateSamples,
     ) { snap, (appState, appSettings), isPremium, recordings, heartRateSamples ->
         val (state, settings, metadata, isL2capConnected) = snap
-        val pref = XposedRemotePrefProvider.create()
         AppleUiState(
             state = state,
             settings = settings,
             metadata = metadata,
             isPremium = isPremium,
             isL2capConnected = isL2capConnected,
-            vendorIdHook = pref.getBoolean(
-                "vendor_id_hook",
-                false
-            ),
-            virtualMic = pref.getBoolean(
-                VirtualMicPrefs.KEY_ENABLED,
-                false
-            ),
-            virtualMicSpoofMode = pref.getBoolean(
-                VirtualMicPrefs.KEY_SPOOF_CALL_MODE,
-                false
-            ),
+            vendorIdHook = XposedState.isVendorIdHookEnabled,
+            virtualMic = XposedState.virtualMicFlow.value,
+            virtualMicSpoofMode = XposedState.virtualMicSpoofModeFlow.value,
             appState = appState,
             appSettings = appSettings,
             recordings = recordings,
             heartRateSamples = heartRateSamples
+        )
+    }
+
+    val uiState = combine(
+        baseUiState,
+        xposedPrefs
+    ) { base, (vendorIdHook, virtualMic, virtualMicSpoofMode) ->
+        base.copy(
+            vendorIdHook = vendorIdHook,
+            virtualMic = virtualMic,
+            virtualMicSpoofMode = virtualMicSpoofMode
         )
     }.stateIn(
         viewModelScope,
@@ -156,9 +166,9 @@ class AppleViewModel(
             settings = device.settings.value,
             metadata = device.metadata.value,
             isPremium = billingManager.provider.isPremium.value,
-            vendorIdHook = XposedRemotePrefProvider.create().getBoolean("vendor_id_hook", false),
-            virtualMic = XposedRemotePrefProvider.create().getBoolean(VirtualMicPrefs.KEY_ENABLED, false),
-            virtualMicSpoofMode = XposedRemotePrefProvider.create().getBoolean(VirtualMicPrefs.KEY_SPOOF_CALL_MODE, false)
+            vendorIdHook = XposedState.isVendorIdHookEnabled,
+            virtualMic = XposedState.virtualMicFlow.value,
+            virtualMicSpoofMode = XposedState.virtualMicSpoofModeFlow.value
         )
     )
 
@@ -206,12 +216,12 @@ class AppleViewModel(
     }
 
     fun setVirtualMic(enabled: Boolean) {
-        XposedRemotePrefProvider.create().putBoolean(VirtualMicPrefs.KEY_ENABLED, enabled)
+        XposedState.setVirtualMic(enabled)
         me.kavishdevar.librepods.utils.SettingsSavedToast.show()
     }
 
     fun setVirtualMicSpoofMode(enabled: Boolean) {
-        XposedRemotePrefProvider.create().putBoolean(VirtualMicPrefs.KEY_SPOOF_CALL_MODE, enabled)
+        XposedState.setVirtualMicSpoofMode(enabled)
         me.kavishdevar.librepods.utils.SettingsSavedToast.show()
     }
 
