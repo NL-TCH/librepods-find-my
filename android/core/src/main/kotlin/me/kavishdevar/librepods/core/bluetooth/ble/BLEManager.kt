@@ -98,12 +98,34 @@ class BLEManager(
          * offen ist. Kurz genug, dass ein schnelles Zu/auf nicht in das alte Zeitfenster
          * des vorherigen Öffnens fällt.
          */
-        private const val CASE_LID_STALE_MS = 3_000L
+        private const val CASE_LID_STALE_MS = 2_500L
 
         /** Mindestabstand zwischen zwei Neustarts des Scans durch den Watchdog. */
         private const val SCAN_RESTART_MIN_INTERVAL_MS = 10_000L
 
+        /** Verzoegerung vor dem Herunterschalten (verhindert Flackern bei kurzem Screen-Off/On). */
+        private const val ADAPTIVE_DOWNGRADE_DELAY_MS = 3_500L
+
+        /** Android-Limit sind 5 Scan-Starts pro 30 s – wir halten sicher Abstand (max. 4 / 28 s). */
+        private const val RATE_LIMIT_WINDOW_MS = 28_000L
+        private const val RATE_LIMIT_MAX_STARTS = 4
+
+        /** Hardware-Batch-Fenster im Screen-Off-Standby (ohne aktiven CPU-Flush!). */
+        private const val SCREEN_OFF_BATCH_DELAY_MS = 5_000L
+
+        /** Kurze TTL-Caches gegen unnoetige Binder-IPCs und AES-Pruefungen in vollen Raeumen. */
+        private const val BONDED_CACHE_TTL_MS = 10_000L
+        private const val RPA_MISS_CACHE_TTL_MS = 6_000L
+
+        private val aesCipherLocal = ThreadLocal.withInitial {
+            Cipher.getInstance("AES/ECB/NoPadding")
+        }
+
         private val caseAdvListeners = java.util.concurrent.CopyOnWriteArraySet<CaseAdvListener>()
+
+        /** Aktive BLEManager-Instanzen fuer Koordination mit Vordergrund-Scannern (z. B. NearbyFinder). */
+        private val activeManagers = java.util.concurrent.CopyOnWriteArraySet<BLEManager>()
+        private val externalHighSpeedScanCount = java.util.concurrent.atomic.AtomicInteger(0)
 
         fun addCaseAdvListener(listener: CaseAdvListener) {
             caseAdvListeners.add(listener)
@@ -111,6 +133,21 @@ class BLEManager(
 
         fun removeCaseAdvListener(listener: CaseAdvListener) {
             caseAdvListeners.remove(listener)
+        }
+
+        /**
+         * Meldet, ob ein dedizierter Vordergrund-Scanner (z. B. NearbyFinder) bereits mit
+         * `LOW_LATENCY` auf `0x07` + `0x12` + `0xFCB2` lauscht. Solange dieser aktiv ist,
+         * pausiert der Hintergrund-BLEManager seinen redundanten Scan und gibt den APCF-Slot frei.
+         */
+        fun setExternalHighSpeedScanActive(active: Boolean) {
+            val count = if (active) {
+                externalHighSpeedScanCount.incrementAndGet()
+            } else {
+                externalHighSpeedScanCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+            }
+            val paused = count > 0
+            activeManagers.forEach { mgr -> mgr.onExternalHighSpeedScanChanged(paused) }
         }
     }
 
@@ -158,8 +195,28 @@ class BLEManager(
     private val lastUnpairedMode = mutableMapOf<MacAddress, Int>()
     private val caseAddressByPublicMac = mutableMapOf<MacAddress, MutableSet<MacAddress>>()
     private val rejectedRandomMac = mutableSetOf<MacAddress>()
+    private val bondedCache = java.util.concurrent.ConcurrentHashMap<MacAddress, Pair<Boolean, Long>>()
+    private val rpaMissCache = java.util.concurrent.ConcurrentHashMap<MacAddress, Long>()
 
     private var flushJob: Job? = null
+    private var adaptiveTransitionJob: Job? = null
+
+    /** Adaptiver Energiespar-Zustand (Standardverhalten: 0 ms Verlust bei Screen-ON). */
+    @Volatile
+    private var screenInteractive = true
+    @Volatile
+    private var l2capConnected = false
+    @Volatile
+    private var externalHighSpeedScanActive = false
+
+    /** Tatsaechlich aktuell aktiver Hardware-Scan-Zustand. */
+    @Volatile
+    private var activeScanMode: Int = Int.MIN_VALUE
+    @Volatile
+    private var activeReportDelay: Long = Long.MIN_VALUE
+
+    /** Zeitstempel der letzten Scan-Starts fuer sicheren Abstand zu Androids 5/30s-Limit. */
+    private val recentStartTimestamps = ArrayDeque<Long>()
 
     /** Läuft der Scan gerade? Der Watchdog startet ihn sonst neu. */
     @Volatile
@@ -176,6 +233,8 @@ class BLEManager(
     private var connectionTimeoutJob: Job? = null
 
     init {
+        activeManagers.add(this)
+        externalHighSpeedScanActive = externalHighSpeedScanCount.get() > 0
         startTimeoutChecker()
         startUnpairedStalenessChecker()
         startCaseLidStalenessChecker()
@@ -219,8 +278,21 @@ class BLEManager(
                     val appleDevice = device as? AppleDevice ?: return@forEach
                     if (!appleDevice.state.value.caseLidOpen) return@forEach
 
+                    // Solange L2CAP verbunden ist und mindestens ein Bud im Case liegt (und keiner im Ohr),
+                    // ist der Deckel physisch noch offen – kein vorzeitiger BLE-Stale-Reset!
+                    val isConnected = appleDevice.connectionState.value == ConnectionState.CONNECTED
+                    val comps = appleDevice.state.value.componentState
+                    val hasBudInCase = comps.any { it.status == ComponentStatus.IN_CASE }
+                    val hasBudInEar = comps.any { it.status == ComponentStatus.IN_EAR }
+                    if (isConnected && hasBudInCase && !hasBudInEar) return@forEach
+
                     val lastSeen = lastSeenMap[appleDevice.macAddress] ?: 0L
-                    if (lastSeen == 0L || now - lastSeen <= CASE_LID_STALE_MS) return@forEach
+                    val staleThreshold = if (activeScanMode == ScanSettings.SCAN_MODE_LOW_POWER) {
+                        6_000L
+                    } else {
+                        CASE_LID_STALE_MS
+                    }
+                    if (lastSeen == 0L || now - lastSeen <= staleThreshold) return@forEach
 
                     Log.i(
                         TAG,
@@ -228,32 +300,29 @@ class BLEManager(
                             "(${appleDevice.macAddress.toRedactedString()})"
                     )
                     appleDevice.updateState { it.copy(caseLidOpen = false) }
+                    reconcileScanState(immediate = false)
                 }
             }
         }
     }
 
     /**
-     * Startet den Scan neu, wenn er nicht (mehr) läuft.
-     *
-     * `startScan()` kann fehlschlagen – Bluetooth war beim Start aus, der Controller hat
-     * „too frequently“ geantwortet oder das System hat den Scan im Hintergrund beendet.
-     * Bisher wurde das einmalig geloggt und der Scan blieb bis zum nächsten
-     * Einstellungswechsel tot; dann erscheint die Proximity-Karte überhaupt nicht mehr.
+     * Startet den Scan neu, wenn er eigentlich laufen sollte (nicht pausiert/gestoppt).
      */
     private fun startScanWatchdog() {
         scope.launch {
             while (isActive) {
-                delay(5.seconds)
+                delay(8.seconds)
 
                 if (scanRunning || stopped) continue
+                if (!shouldBeScanning()) continue
                 if (bluetoothAdapter?.isEnabled != true) continue
                 if (SystemClock.elapsedRealtime() - lastScanStartAt < SCAN_RESTART_MIN_INTERVAL_MS) {
                     continue
                 }
 
                 Log.i(TAG, "BLE-Scan läuft nicht – Neustart")
-                start()
+                reconcileScanState(immediate = true)
             }
         }
     }
@@ -296,10 +365,168 @@ class BLEManager(
         }
     }
 
+    private data class TargetScanProfile(
+        val shouldScan: Boolean,
+        val mode: Int,
+        val reportDelayMs: Long
+    )
+
+    private fun shouldBeScanning(): Boolean {
+        if (stopped || externalHighSpeedScanActive) return false
+        // Display AUS + L2CAP aktiv: alle Live-Daten laufen ueber L2CAP, Popup ist aus -> 0 % BLE-Strom
+        if (!screenInteractive && l2capConnected) return false
+        return true
+    }
+
+    private fun hasAnyOpenCaseLid(): Boolean =
+        getDevices().values.filterIsInstance<AppleDevice>().any { it.state.value.caseLidOpen }
+
+    private fun computeTargetProfile(): TargetScanProfile {
+        if (!shouldBeScanning()) {
+            return TargetScanProfile(shouldScan = false, mode = ScanSettings.SCAN_MODE_LOW_POWER, reportDelayMs = 0L)
+        }
+        return when {
+            // Display AN + (nicht verbunden ODER Case-Deckel offen): sofortige Deckel-Erkennung (<200 ms)
+            // ohne die 2–4 s Totzeit von SCAN_MODE_BALANCED (sofern Nutzer nicht explizit LOW_POWER wählte).
+            screenInteractive && (!l2capConnected || hasAnyOpenCaseLid()) -> TargetScanProfile(
+                shouldScan = true,
+                mode = if (scanMode == ScanSettings.SCAN_MODE_LOW_POWER) {
+                    ScanSettings.SCAN_MODE_LOW_POWER
+                } else {
+                    ScanSettings.SCAN_MODE_LOW_LATENCY
+                },
+                reportDelayMs = 0L
+            )
+            // Display AN + L2CAP aktiv + Deckel zu: BALANCED statt LOW_POWER (spart Strom, aber reagiert
+            // beim Deckelöffnen deutlich schneller als 5 s LOW_POWER-Fenster).
+            screenInteractive && l2capConnected -> TargetScanProfile(
+                shouldScan = true,
+                mode = if (scanMode == ScanSettings.SCAN_MODE_LOW_POWER) {
+                    ScanSettings.SCAN_MODE_LOW_POWER
+                } else {
+                    ScanSettings.SCAN_MODE_BALANCED
+                },
+                reportDelayMs = 0L
+            )
+            // Display AUS + getrennt: minimaler Duty-Cycle + reines Hardware-Batching ohne CPU-Flush
+            else -> TargetScanProfile(
+                shouldScan = true,
+                mode = ScanSettings.SCAN_MODE_LOW_POWER,
+                reportDelayMs = SCREEN_OFF_BATCH_DELAY_MS
+            )
+        }
+    }
+
+    fun setScreenInteractive(interactive: Boolean) {
+        if (screenInteractive == interactive) return
+        screenInteractive = interactive
+        // Hochschalten bei Screen-ON sofort (0 ms), Herunterschalten bei Screen-OFF sanft entprellen
+        reconcileScanState(immediate = interactive)
+    }
+
+    fun setL2capConnected(connected: Boolean) {
+        if (l2capConnected == connected) return
+        l2capConnected = connected
+        // Bei Trennung (wenn Display an) sofort hochschalten; beim Verbinden sanft herunterfahren
+        reconcileScanState(immediate = !connected && screenInteractive)
+    }
+
+    private fun onExternalHighSpeedScanChanged(active: Boolean) {
+        if (externalHighSpeedScanActive == active) return
+        externalHighSpeedScanActive = active
+        reconcileScanState(immediate = true)
+    }
+
+    private fun reconcileScanState(immediate: Boolean) {
+        adaptiveTransitionJob?.cancel()
+        adaptiveTransitionJob = null
+        if (stopped) return
+
+        val target = computeTargetProfile()
+        if (!target.shouldScan) {
+            if (!scanRunning) return
+            if (immediate) {
+                pauseScanOnly()
+            } else {
+                adaptiveTransitionJob = scope.launch {
+                    delay(ADAPTIVE_DOWNGRADE_DELAY_MS)
+                    if (!computeTargetProfile().shouldScan) pauseScanOnly()
+                }
+            }
+            return
+        }
+
+        if (scanRunning && activeScanMode == target.mode && activeReportDelay == target.reportDelayMs) {
+            return
+        }
+
+        val isUpgrade = !scanRunning || target.mode > activeScanMode || target.reportDelayMs < activeReportDelay
+        val waitMs = when {
+            immediate || isUpgrade -> rateLimitDelayMs()
+            else -> maxOf(ADAPTIVE_DOWNGRADE_DELAY_MS, rateLimitDelayMs())
+        }
+
+        if (waitMs <= 0L) {
+            applyScanProfile(target)
+        } else {
+            adaptiveTransitionJob = scope.launch {
+                delay(waitMs)
+                if (stopped) return@launch
+                val fresh = computeTargetProfile()
+                if (!fresh.shouldScan) {
+                    pauseScanOnly()
+                } else if (!scanRunning || activeScanMode != fresh.mode || activeReportDelay != fresh.reportDelayMs) {
+                    applyScanProfile(fresh)
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun rateLimitDelayMs(): Long {
+        val now = SystemClock.elapsedRealtime()
+        while (recentStartTimestamps.isNotEmpty() && now - recentStartTimestamps.first() > RATE_LIMIT_WINDOW_MS) {
+            recentStartTimestamps.removeFirst()
+        }
+        if (recentStartTimestamps.size < RATE_LIMIT_MAX_STARTS) return 0L
+        return (RATE_LIMIT_WINDOW_MS - (now - recentStartTimestamps.first()) + 250L).coerceAtLeast(250L)
+    }
+
+    @Synchronized
+    private fun recordScanStartTimestamp() {
+        val now = SystemClock.elapsedRealtime()
+        while (recentStartTimestamps.isNotEmpty() && now - recentStartTimestamps.first() > RATE_LIMIT_WINDOW_MS) {
+            recentStartTimestamps.removeFirst()
+        }
+        recentStartTimestamps.addLast(now)
+    }
+
     fun start() {
         stopped = false
-        lastScanStartAt = SystemClock.elapsedRealtime()
+        reconcileScanState(immediate = true)
+    }
 
+    private fun pauseScanOnly() {
+        flushJob?.cancel()
+        flushJob = null
+        if (!scanRunning) return
+        scanRunning = false
+        activeScanMode = Int.MIN_VALUE
+        activeReportDelay = Long.MIN_VALUE
+        val bleScanner = bluetoothAdapter?.bluetoothLeScanner ?: return
+        try {
+            bleScanner.stopScan(scanCallback)
+            Log.i(TAG, "paused BLE scan (screen=$screenInteractive, l2cap=$l2capConnected, ext=$externalHighSpeedScanActive)")
+        } catch (e: Exception) {
+            Log.e(TAG, "error pausing BLE scan", e)
+        }
+    }
+
+    private fun applyScanProfile(profile: TargetScanProfile) {
+        if (!profile.shouldScan) {
+            pauseScanOnly()
+            return
+        }
         val bleScanner = bluetoothAdapter?.bluetoothLeScanner
         if (bleScanner == null) {
             scanRunning = false
@@ -307,35 +534,27 @@ class BLEManager(
             return
         }
 
+        if (scanRunning) {
+            flushJob?.cancel()
+            flushJob = null
+            runCatching { bleScanner.stopScan(scanCallback) }
+            scanRunning = false
+        }
+
+        lastScanStartAt = SystemClock.elapsedRealtime()
+        recordScanStartTimestamp()
+
         val scanSettings = ScanSettings.Builder()
-            .setScanMode(scanMode)
+            .setScanMode(profile.mode)
             .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
             .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
             .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
-            .setReportDelay(reportDelay)
+            .setReportDelay(profile.reportDelayMs)
             .build()
 
-        val budsFilter = ScanFilter.Builder()
-            .setManufacturerData(
-                0x004C,
-                byteArrayOf(0x07, 0x00, 0x01),
-                byteArrayOf(0xFF.toByte(), 0x00, 0xFF.toByte())
-            )
-            .build()
-
-        val chargingCaseFilter = ScanFilter.Builder()
-            .setManufacturerData(
-                0x004C,
-                byteArrayOf(0x07, 0x00, 0x06),
-                byteArrayOf(0xFF.toByte(), 0x00, 0xFF.toByte())
-            )
-            .build()
-
-        // Fängt JEDES Apple-Proximity-Pairing-Advertisement (Typ 0x07) ab – auch das
-        // einer noch ungekoppelten AirPods. Die beiden Filter darüber matchen nur
-        // `mfr[2] == 0x01` bzw. `0x06`; ein ungekoppeltes Gerät sendet dort einen anderen
-        // Wert und würde vom Controller verworfen, bevor der Callback läuft.
-        val anyProximityFilter = ScanFilter.Builder()
+        // Ein einziger kompakter APCF-Hardware-Filter fuer Apple 0x004C Typ 0x07 (deckt Buds,
+        // verschluesseltes CaseAdv 0x06 und ungekoppelte AirPods ab; spart 2 APCF-Hardware-Slots).
+        val appleProximityFilter = ScanFilter.Builder()
             .setManufacturerData(
                 0x004C,
                 byteArrayOf(0x07),
@@ -345,70 +564,69 @@ class BLEManager(
 
         try {
             bleScanner.startScan(
-                listOf(budsFilter, chargingCaseFilter, anyProximityFilter),
+                listOf(appleProximityFilter),
                 scanSettings,
                 scanCallback
             )
             scanRunning = true
-            Log.i(TAG, "started BLE scan: mode=${scanMode}, delay=${reportDelay}")
+            activeScanMode = profile.mode
+            activeReportDelay = profile.reportDelayMs
+            Log.i(
+                TAG,
+                "started adaptive BLE scan: mode=${profile.mode}, delay=${profile.reportDelayMs}ms " +
+                    "(screen=$screenInteractive, l2cap=$l2capConnected)"
+            )
         } catch (e: Exception) {
             scanRunning = false
+            activeScanMode = Int.MIN_VALUE
+            activeReportDelay = Long.MIN_VALUE
             if (e.message?.contains("too frequently") == true) {
-                scope.launch {
-                    delay(5.seconds)
-                    start()
+                adaptiveTransitionJob?.cancel()
+                adaptiveTransitionJob = scope.launch {
+                    delay(6.seconds)
+                    if (!stopped) reconcileScanState(immediate = true)
                 }
             } else {
                 Log.e(TAG, "error starting BLE scan", e)
-            }
-        }
-
-        flushJob = scope.launch {
-            while (isActive) {
-                delay(reportDelay.milliseconds)
-                try {
-                    bleScanner.flushPendingScanResults(scanCallback)
-                } catch (e: Exception) {
-                    Log.e(TAG, "error flushing pending scan results", e)
-                }
             }
         }
     }
 
     fun stop() {
         stopped = true
-        scanRunning = false
-        flushJob?.cancel()
+        adaptiveTransitionJob?.cancel()
+        adaptiveTransitionJob = null
+        pauseScanOnly()
+    }
+
+    fun shutdown() {
+        stop()
         connectionTimeoutJob?.cancel()
-        val bleScanner = bluetoothAdapter?.bluetoothLeScanner ?: return
-        try {
-            bleScanner.stopScan(scanCallback)
-            Log.i(TAG, "stopped BLE scan")
-        } catch (e: Exception) {
-            Log.e(TAG, "error stopping BLE scan", e)
-        }
+        connectionTimeoutJob = null
+        activeManagers.remove(this)
     }
 
     fun updateIrkMap(irkMap: Map<MacAddress, ByteArray>) {
         this.irkMap = irkMap
         rejectedRandomMac.clear()
+        rpaMissCache.clear()
     }
 
     fun updateEncKeyMap(encKeyMap: Map<MacAddress, ByteArray>) {
         this.encKeyMap = encKeyMap
         rejectedRandomMac.clear()
+        rpaMissCache.clear()
     }
 
     fun updateScanMode(scanMode: Int) {
-        stop()
         this.scanMode = scanMode
-        start()
+        if (!stopped) reconcileScanState(immediate = true)
     }
 
     fun updateReportDelay(reportDelay: Long) {
-        stop()
         this.reportDelay = reportDelay
-        start()
+        // Adaptive mode nutzt event-getriebene 0 ms bei Screen-ON und 5000 ms Hardware-Batch bei Screen-OFF.
+        if (!stopped) reconcileScanState(immediate = false)
     }
 
     private fun processScanResult(result: ScanResult) {
@@ -435,6 +653,16 @@ class BLEManager(
             return
         }
 
+        if (manufacturerData.size >= 3 && (manufacturerData[0].toInt() and 0xFF) == 0x07) {
+            Log.d(
+                TAG,
+                "unresolved 0x07 adv: mac=${macAddress.toRedactedString()} len=${manufacturerData.size} " +
+                    "b1=0x${(manufacturerData[1].toInt() and 0xFF).toString(16)} " +
+                    "b2=0x${(manufacturerData[2].toInt() and 0xFF).toString(16)} rssi=${result.rssi} " +
+                    "irks=${irkMap.size}"
+            )
+        }
+
         // Kein bekanntes Gerät.
         //
         // Bewusst **ohne** Auswertung von `mfr[2]`: ein in Android entkoppeltes Gerät hält
@@ -450,12 +678,21 @@ class BLEManager(
         rejectedRandomMac.add(macAddress)
     }
 
-    /** Ist das Gerät in Android aktuell gekoppelt? */
-    private fun isBonded(mac: MacAddress): Boolean = try {
-        bluetoothAdapter?.getRemoteDevice(mac.value)?.bondState ==
-            android.bluetooth.BluetoothDevice.BOND_BONDED
-    } catch (_: Exception) {
-        false
+    /** Ist das Gerät in Android aktuell gekoppelt (10s-TTL-Cache gegen Binder-IPC-Spam)? */
+    private fun isBonded(mac: MacAddress): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        bondedCache[mac]?.let { (cached, ts) ->
+            if (now - ts < BONDED_CACHE_TTL_MS) return cached
+        }
+        val result = try {
+            bluetoothAdapter?.getRemoteDevice(mac.value)?.bondState ==
+                android.bluetooth.BluetoothDevice.BOND_BONDED
+        } catch (_: Exception) {
+            false
+        }
+        if (bondedCache.size > 128) bondedCache.clear()
+        bondedCache[mac] = result to now
+        return result
     }
 
     /**
@@ -545,18 +782,22 @@ class BLEManager(
         }
 
         if (deviceMac == null) {
-            irkMap.forEach { (macAddress, irk) ->
-                if (verifyRPA(bleMac.value, irk)) {
-                    Log.i(TAG, "new RPA verified for device ${macAddress.toRedactedString()}")
-                    deviceMac = macAddress
-                    rpasByPublicMac.getOrPut(macAddress) { mutableSetOf() }.add(bleMac)
+            val now = SystemClock.elapsedRealtime()
+            val lastMiss = rpaMissCache[bleMac]
+            if (lastMiss == null || now - lastMiss >= RPA_MISS_CACHE_TTL_MS) {
+                irkMap.forEach { (macAddress, irk) ->
+                    if (verifyRPA(bleMac.value, irk)) {
+                        Log.i(TAG, "new RPA verified for device ${macAddress.toRedactedString()}")
+                        deviceMac = macAddress
+                        rpasByPublicMac.getOrPut(macAddress) { mutableSetOf() }.add(bleMac)
+                        rpaMissCache.remove(bleMac)
+                    }
+                }
+                if (deviceMac == null) {
+                    if (rpaMissCache.size > 256) rpaMissCache.clear()
+                    rpaMissCache[bleMac] = now
                 }
             }
-        }
-
-        if (deviceMac == null) {
-            // NICHT in rejectedRandomMac aufnehmen – sonst bekommt ein unbekanntes Gerät
-            // (z. B. ungekoppelte AirPods) nur eine einzige Chance, gemeldet zu werden.
         }
 
         return devices[deviceMac]?.macAddress
@@ -571,9 +812,9 @@ class BLEManager(
         val encrypted = data.copyOfRange(data.size - 16, data.size)
 
         val plaintext = try {
-            @SuppressLint("GetInstance")
-            val cipher = Cipher.getInstance("AES/ECB/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(encKeyMap[publicMac], "AES"))
+            val key = encKeyMap[publicMac] ?: return
+            val cipher = aesCipherLocal.get() ?: Cipher.getInstance("AES/ECB/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
             cipher.doFinal(encrypted)
         } catch (_: Exception) {
             Log.e(TAG, "error decrypting data for device ${publicMac.toRedactedString()}")
@@ -646,9 +887,40 @@ class BLEManager(
                     batteries.find { it.component == BatteryComponent.RIGHT }?.status != BatteryStatus.CHARGING ||
                     batteries.find { it.component == BatteryComponent.RIGHT }?.status != BatteryStatus.OPTIMIZED_CHARGING
 
-            device.updateState { state ->
-                state.copy(
-                    battery = merged
+            val nextPrimary = if (!budInCase) {
+                if (primaryLeft) DeviceComponent.LEFT else DeviceComponent.RIGHT
+            } else {
+                previousState.primaryComponent
+            }
+
+            val isConnected = device.connectionState.value == ConnectionState.CONNECTED
+            val nextComponentState = if (!isConnected) {
+                val leftCharging = batteries.any { it.component == BatteryComponent.LEFT && it.status == BatteryStatus.CHARGING }
+                val rightCharging = batteries.any { it.component == BatteryComponent.RIGHT && it.status == BatteryStatus.CHARGING }
+                setOf(
+                    DeviceComponentState(
+                        component = DeviceComponent.LEFT,
+                        status = if (isLeftInEar) ComponentStatus.IN_EAR else if (leftCharging) ComponentStatus.IN_CASE else ComponentStatus.OUT_OF_EAR
+                    ),
+                    DeviceComponentState(
+                        component = DeviceComponent.RIGHT,
+                        status = if (isRightInEar) ComponentStatus.IN_EAR else if (rightCharging) ComponentStatus.IN_CASE else ComponentStatus.OUT_OF_EAR
+                    )
+                )
+            } else {
+                previousState.componentState
+            }
+
+            // Atomares State-Update: battery, componentState und caseLidOpen in EINEM Emission-Schritt,
+            // damit der Bottom-Popup-Trigger niemals caseLidOpen=true mit veraltetem IN_EAR oder leerem
+            // Akku sieht!
+            device.updateState { cur ->
+                cur.copy(
+                    battery = merged,
+                    primaryComponent = nextPrimary,
+                    state = state,
+                    caseLidOpen = lidOpen,
+                    componentState = nextComponentState
                 )
             }
 
@@ -659,31 +931,17 @@ class BLEManager(
                 )
             }
 
-            if ((previousState.primaryComponent != if (primaryLeft) DeviceComponent.LEFT else DeviceComponent.RIGHT) && !budInCase) {
-                device.updateState { state ->
-                    state.copy(
-                        primaryComponent = if (primaryLeft) DeviceComponent.LEFT else DeviceComponent.RIGHT
-                    )
-                }
-                Log.d(TAG, "primary component changed for ${device.macAddress.toRedactedString()}: ${if (primaryLeft) DeviceComponent.LEFT else DeviceComponent.RIGHT}")
+            if (previousState.primaryComponent != nextPrimary) {
+                Log.d(TAG, "primary component changed for ${device.macAddress.toRedactedString()}: $nextPrimary")
             }
 
             if (previousState.state != state) {
-                device.updateState { appleState ->
-                    appleState.copy(
-                        state = state
-                    )
-                }
                 Log.d(TAG, "state changed for ${device.macAddress.toRedactedString()}: $state")
             }
 
             if (previousState.caseLidOpen != lidOpen) {
-                device.updateState {
-                    it.copy(
-                        caseLidOpen = lidOpen
-                    )
-                }
                 Log.d(TAG, "case lid open changed for ${device.macAddress.toRedactedString()}: $lidOpen")
+                reconcileScanState(immediate = lidOpen)
             }
 
             if (device.metadata.value.color != color) {
@@ -696,26 +954,6 @@ class BLEManager(
 
             if (device.connectionState.value == ConnectionState.DISCONNECTED) {
                 device.updateConnectionState(ConnectionState.AVAILABLE)
-            }
-
-            if (device.connectionState.value != ConnectionState.CONNECTED) {
-                val leftCharging = batteries.any { it.component == BatteryComponent.LEFT && it.status == BatteryStatus.CHARGING }
-                val rightCharging = batteries.any { it.component == BatteryComponent.RIGHT && it.status == BatteryStatus.CHARGING }
-
-                device.updateState {
-                    it.copy(
-                        componentState = setOf(
-                            DeviceComponentState(
-                                component = DeviceComponent.LEFT,
-                                status = if (isLeftInEar) ComponentStatus.IN_EAR else if (leftCharging) ComponentStatus.IN_CASE else ComponentStatus.OUT_OF_EAR
-                            ),
-                            DeviceComponentState(
-                                component = DeviceComponent.RIGHT,
-                                status = if (isRightInEar) ComponentStatus.IN_EAR else if (rightCharging) ComponentStatus.IN_CASE else ComponentStatus.OUT_OF_EAR
-                            )
-                        )
-                    )
-                }
             }
         } else {
             Log.w(
@@ -747,8 +985,7 @@ class BLEManager(
 
                 for ((publicMac, key) in encKeyMap.toMap()) {
                     val plaintext = try {
-                        @SuppressLint("GetInstance")
-                        val cipher = Cipher.getInstance("AES/ECB/NoPadding")
+                        val cipher = aesCipherLocal.get() ?: Cipher.getInstance("AES/ECB/NoPadding")
                         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
                         cipher.doFinal(encrypted)
                     } catch (_: Exception) {

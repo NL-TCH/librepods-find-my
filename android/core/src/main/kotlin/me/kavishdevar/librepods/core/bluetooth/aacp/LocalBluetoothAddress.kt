@@ -11,7 +11,9 @@ import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
+import me.kavishdevar.librepods.core.privileged.PrivilegedShell
 
 /**
  * Ermittelt die lokale Bluetooth-Adresse des Telefons.
@@ -77,25 +79,37 @@ object LocalBluetoothAddress {
             Log.w(TAG, "getAddress() fehlgeschlagen: ${e.message}")
         }
 
-        // 2) Root-Fallback (nie im Main-Thread, waitFor() blockiert)
+        // 2) Direktes Settings.Secure-Lesen (klappt z. B. mit WRITE_SECURE_SETTINGS via Shizuku)
+        try {
+            val direct = Settings.Secure.getString(context.contentResolver, "bluetooth_address")?.trim()
+            if (!direct.isNullOrBlank() && direct != UNAVAILABLE && MAC_REGEX.matches(direct)) {
+                Log.i(TAG, "Lokale BT-Adresse über Settings.Secure: $direct")
+                cached = direct
+                return direct
+            }
+        } catch (_: Throwable) {
+        }
+
+        // 3) PrivilegedShell: Shizuku zuerst, Root (su) nur als Fallback (nie im Main-Thread)
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            Log.d(TAG, "su-Fallback übersprungen (Main-Thread)")
+            Log.d(TAG, "Shell-Fallback übersprungen (Main-Thread)")
             return null
         }
         try {
-            val process = Runtime.getRuntime()
-                .exec(arrayOf("su", "-c", "settings get secure bluetooth_address"))
-            val exit = process.waitFor()
-            if (exit == 0) {
-                val address = process.inputStream.bufferedReader().use { it.readLine() }?.trim()
-                if (!address.isNullOrBlank() && MAC_REGEX.matches(address)) {
-                    Log.i(TAG, "Lokale BT-Adresse über su: $address")
+            val res = PrivilegedShell.execArgs(
+                arrayOf("settings", "get", "secure", "bluetooth_address"),
+                timeoutMs = 3_000L
+            )
+            if (res.isSuccess) {
+                val address = res.stdout.lineSequence().firstOrNull()?.trim()
+                if (!address.isNullOrBlank() && address != UNAVAILABLE && MAC_REGEX.matches(address)) {
+                    Log.i(TAG, "Lokale BT-Adresse über ${res.backend}: $address")
                     cached = address
                     return address
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "su-Fallback fehlgeschlagen: ${e.message}")
+            Log.w(TAG, "Shell-Fallback fehlgeschlagen: ${e.message}")
         }
 
         Log.w(TAG, "Lokale BT-Adresse nicht ermittelbar")

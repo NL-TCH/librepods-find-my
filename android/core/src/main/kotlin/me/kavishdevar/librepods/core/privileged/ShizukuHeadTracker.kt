@@ -84,74 +84,85 @@ object ShizukuHeadTracker {
 
     private var lastSendFailureLog = 0L
 
-    fun isRootAvailable(): Boolean = try {
-        val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
-        val exit = p.waitFor()
-        exit == 0
-    } catch (_: Throwable) {
-        false
-    }
+    fun isRootAvailable(): Boolean = PrivilegedShell.isRootAvailable()
 
-    fun isShizukuAvailable(): Boolean = try {
-        Shizuku.pingBinder()
-    } catch (t: Throwable) {
-        false
-    }
+    fun isShizukuAvailable(): Boolean = PrivilegedShell.isShizukuRunning()
 
-    fun hasPermission(): Boolean = try {
-        Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED
-    } catch (t: Throwable) {
-        false
-    }
+    fun hasPermission(): Boolean = PrivilegedShell.hasShizukuPermission()
 
     fun requestPermission(requestCode: Int) {
-        try {
-            Shizuku.requestPermission(requestCode)
-        } catch (t: Throwable) {
-            Log.e(TAG, "requestPermission failed", t)
-        }
+        PrivilegedShell.requestShizukuPermission(requestCode)
     }
 
     fun grantWriteSecureSettingsViaShizuku(context: Context) {
-        if (context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            return
-        }
-        if (!hasPermission()) return
-
-        try {
-            val cmd = arrayOf("pm", "grant", context.packageName, "android.permission.WRITE_SECURE_SETTINGS")
-            val method = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java
-            )
-            method.isAccessible = true
-            val process = method.invoke(null, cmd, null, null) as Process
-            val exitCode = process.waitFor()
-            Log.i(TAG, "Granted WRITE_SECURE_SETTINGS via Shizuku (exit code: $exitCode)")
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to self-grant WRITE_SECURE_SETTINGS via Shizuku", t)
-        }
+        PrivilegedShell.grantPermission(
+            context = context,
+            permission = android.Manifest.permission.WRITE_SECURE_SETTINGS,
+            allowRootFallback = true
+        )
     }
+
+    private val initializedMetadataMacs = java.util.Collections.synchronizedSet(HashSet<String>())
 
     @Synchronized
     fun ensureBound(context: Context): Boolean {
         if (!hasPermission()) return false
-        if (service != null && _connected.value) return true
-        val ok = bindBlocking(context)
-        if (ok) _connected.value = true
-        return ok
+        if (service != null) return true
+        return bindBlocking(context)
     }
 
     fun setBluetoothMetadata(context: Context, macAddress: String, key: Int, value: ByteArray): Boolean {
-        ensureBound(context)
+        if (!ensureBound(context)) return false
         return try {
             val res = service?.setBluetoothMetadata(macAddress, key, value) ?: false
-            Log.i(TAG, "HeadTrackerUserService setBluetoothMetadata key=$key mac=$macAddress -> $res")
+            Log.d(TAG, "HeadTrackerUserService setBluetoothMetadata key=$key mac=$macAddress -> $res")
             res
         } catch (t: Throwable) {
             Log.e(TAG, "setBluetoothMetadata failed for mac=$macAddress key=$key", t)
+            false
+        }
+    }
+
+    /**
+     * Pushes AirPods L/R/Case battery levels and charging flags into Android's native
+     * `BluetoothDevice` untethered headset metadata (keys 6, 10–15, 17–19) via Shizuku's
+     * `BLUETOOTH_PRIVILEGED` permission — no Root required.
+     */
+    fun syncAirPodsBatteryMetadata(
+        context: Context,
+        macAddress: String,
+        left: Int,
+        leftCharging: Boolean,
+        right: Int,
+        rightCharging: Boolean,
+        caseLevel: Int,
+        caseCharging: Boolean
+    ): Boolean {
+        if (!ensureBound(context)) return false
+        val svc = service ?: return false
+        val mac = macAddress.uppercase()
+        return try {
+            if (initializedMetadataMacs.add(mac)) {
+                svc.setBluetoothMetadata(mac, 6, "true".toByteArray()) // METADATA_IS_UNTETHERED_HEADSET
+                svc.setBluetoothMetadata(mac, 17, "Untethered Headset".toByteArray()) // METADATA_DEVICE_TYPE
+            }
+            val validBuds = listOf(left, right).filter { it in 0..100 }
+            val mainBattery = if (validBuds.isNotEmpty()) validBuds.min() else caseLevel.takeIf { it in 0..100 } ?: -1
+            val mainCharging = (left in 0..100 && leftCharging) || (right in 0..100 && rightCharging)
+
+            val okL = svc.setBluetoothMetadata(mac, 10, (if (left in 0..100) left else -1).toString().toByteArray())
+            val okR = svc.setBluetoothMetadata(mac, 11, (if (right in 0..100) right else -1).toString().toByteArray())
+            val okC = svc.setBluetoothMetadata(mac, 12, (if (caseLevel in 0..100) caseLevel else -1).toString().toByteArray())
+            svc.setBluetoothMetadata(mac, 13, leftCharging.toString().toByteArray())
+            svc.setBluetoothMetadata(mac, 14, rightCharging.toString().toByteArray())
+            svc.setBluetoothMetadata(mac, 15, caseCharging.toString().toByteArray())
+            val okMain = svc.setBluetoothMetadata(mac, 18, mainBattery.toString().toByteArray())
+            svc.setBluetoothMetadata(mac, 19, mainCharging.toString().toByteArray())
+            val ok = okL || okR || okC || okMain
+            Log.i(TAG, "Shizuku BT battery metadata sync mac=$mac L=$left R=$right C=$caseLevel main=$mainBattery -> ok=$ok")
+            ok
+        } catch (t: Throwable) {
+            Log.e(TAG, "syncAirPodsBatteryMetadata failed for $mac", t)
             false
         }
     }

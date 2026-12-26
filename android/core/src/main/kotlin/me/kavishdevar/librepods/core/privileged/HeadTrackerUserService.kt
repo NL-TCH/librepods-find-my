@@ -99,44 +99,200 @@ class HeadTrackerUserService : IHeadTrackerService.Stub() {
         buildMethod.invoke(builderInstance) as android.content.AttributionSource
     }
 
+    @Volatile
+    private var cachedIBluetooth: Any? = null
+
+    private fun wrapIfBinder(obj: Any?): Any? {
+        if (obj == null) return null
+        if (obj is android.os.IBinder) {
+            return runCatching {
+                val stub = Class.forName("android.bluetooth.IBluetooth\$Stub")
+                stub.getMethod("asInterface", android.os.IBinder::class.java).invoke(null, obj)
+            }.getOrNull()
+        }
+        return obj
+    }
+
+    private fun createBluetoothDevice(macAddress: String): android.bluetooth.BluetoothDevice {
+        val normalized = macAddress.trim().uppercase()
+        val parcel = android.os.Parcel.obtain()
+        return try {
+            parcel.writeString(normalized)
+            parcel.setDataPosition(0)
+            android.bluetooth.BluetoothDevice.CREATOR.createFromParcel(parcel)
+        } finally {
+            parcel.recycle()
+        }
+    }
+
+    private fun resolveIBluetoothDirect(): Any? {
+        cachedIBluetooth?.let { existing ->
+            val binder = runCatching { (existing as? android.os.IInterface)?.asBinder() }.getOrNull()
+            if (binder == null || binder.isBinderAlive) return existing
+            cachedIBluetooth = null
+        }
+
+        val serviceManagerClass = Class.forName("android.os.ServiceManager")
+        val getServiceMethod = serviceManagerClass.getMethod("getService", String::class.java)
+
+        // 1. bluetooth_manager -> IBluetoothManager -> getAdapter() / getBluetooth() / registerAdapter(null)
+        val mgrBinder = runCatching { getServiceMethod.invoke(null, "bluetooth_manager") as? android.os.IBinder }.getOrNull()
+        if (mgrBinder != null) {
+            val mgrStub = runCatching { Class.forName("android.bluetooth.IBluetoothManager\$Stub") }.getOrNull()
+            val mgr = runCatching {
+                mgrStub?.getMethod("asInterface", android.os.IBinder::class.java)?.invoke(null, mgrBinder)
+            }.getOrNull()
+            if (mgr != null) {
+                for (name in listOf("getAdapter", "getBluetooth")) {
+                    val res = runCatching {
+                        val m = mgr.javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 }
+                        wrapIfBinder(m?.invoke(mgr))
+                    }.getOrNull()
+                    if (res != null) {
+                        Log.i(TAG, "resolveIBluetoothDirect via IBluetoothManager.$name -> ${res.javaClass.name}")
+                        cachedIBluetooth = res
+                        return res
+                    }
+                }
+                val fromRegister = runCatching {
+                    val m = mgr.javaClass.methods.firstOrNull { it.name == "registerAdapter" && it.parameterCount == 1 }
+                    if (m != null) {
+                        val cbIface = m.parameterTypes[0]
+                        val dummyBinder = android.os.Binder()
+                        val cbProxy = java.lang.reflect.Proxy.newProxyInstance(
+                            cbIface.classLoader,
+                            arrayOf(cbIface)
+                        ) { _, method, _ ->
+                            when (method.name) {
+                                "asBinder" -> dummyBinder
+                                "toString" -> "LibrePodsBtMgrCb"
+                                "hashCode" -> System.identityHashCode(dummyBinder)
+                                "equals" -> false
+                                else -> null
+                            }
+                        }
+                        val out = wrapIfBinder(m.invoke(mgr, cbProxy))
+                        runCatching {
+                            mgr.javaClass.methods.firstOrNull { it.name == "unregisterAdapter" && it.parameterCount == 1 }
+                                ?.invoke(mgr, cbProxy)
+                        }
+                        out
+                    } else null
+                }.onFailure { Log.w(TAG, "registerAdapter(cbProxy) failed", it) }.getOrNull()
+                if (fromRegister != null) {
+                    Log.i(TAG, "resolveIBluetoothDirect via IBluetoothManager.registerAdapter -> ${fromRegister.javaClass.name}")
+                    cachedIBluetooth = fromRegister
+                    return fromRegister
+                }
+                Log.w(
+                    TAG,
+                    "IBluetoothManager methods: " + mgr.javaClass.methods.map { "${it.name}(${it.parameterCount})" }.distinct().sorted().joinToString(",")
+                )
+            }
+        }
+
+        // 2. Legacy direct "bluetooth" binder
+        val rawBinder = runCatching { getServiceMethod.invoke(null, "bluetooth") as? android.os.IBinder }.getOrNull()
+        val legacy = wrapIfBinder(rawBinder)
+        if (legacy != null) {
+            cachedIBluetooth = legacy
+            return legacy
+        }
+        return null
+    }
+
     override fun setBluetoothMetadata(macAddress: String, key: Int, value: ByteArray): Boolean {
         return try {
-            val bm = systemContext.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
-            val adapter = bm?.adapter ?: return false
-            val device = adapter.getRemoteDevice(macAddress)
+            val device = createBluetoothDevice(macAddress)
+            val iBluetooth = resolveIBluetoothDirect() ?: run {
+                Log.w(TAG, "setBluetoothMetadata: could not resolve IBluetooth binder")
+                return false
+            }
 
-            val serviceManagerClass = Class.forName("android.os.ServiceManager")
-            val getServiceMethod = serviceManagerClass.getMethod("getService", String::class.java)
-            val rawBinder = getServiceMethod.invoke(null, "bluetooth") as? android.os.IBinder ?: return false
-
-            val iBluetoothStubClass = Class.forName("android.bluetooth.IBluetooth\$Stub")
-            val asInterfaceMethod = iBluetoothStubClass.getMethod("asInterface", android.os.IBinder::class.java)
-            val iBluetoothInstance = asInterfaceMethod.invoke(null, rawBinder) ?: return false
-
-            val setMetadataMethod = iBluetoothInstance.javaClass.getMethod(
-                "setMetadata",
-                android.bluetooth.BluetoothDevice::class.java,
-                Int::class.javaPrimitiveType,
-                ByteArray::class.java,
-                android.content.AttributionSource::class.java
-            )
-            setMetadataMethod.isAccessible = true
-            val res = setMetadataMethod.invoke(iBluetoothInstance, device, key, value, shellAttributionSource) as? Boolean ?: false
-            Log.i(TAG, "HeadTrackerUserService setBluetoothMetadata key=$key mac=$macAddress -> $res")
+            val m5 = iBluetooth.javaClass.methods.firstOrNull {
+                it.name == "setMetadata" && it.parameterCount == 5 &&
+                    it.parameterTypes[0] == android.bluetooth.BluetoothDevice::class.java &&
+                    it.parameterTypes[1] == Int::class.javaPrimitiveType &&
+                    it.parameterTypes[2] == ByteArray::class.java
+            }
+            val m4 = iBluetooth.javaClass.methods.firstOrNull {
+                it.name == "setMetadata" && it.parameterCount == 4 &&
+                    it.parameterTypes[0] == android.bluetooth.BluetoothDevice::class.java &&
+                    it.parameterTypes[1] == Int::class.javaPrimitiveType &&
+                    it.parameterTypes[2] == ByteArray::class.java
+            }
+            val res = if (m5 != null) {
+                m5.isAccessible = true
+                val recvCls = m5.parameterTypes[4]
+                val recv = runCatching { recvCls.getMethod("get").invoke(null) }.getOrNull()
+                    ?: recvCls.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+                m5.invoke(iBluetooth, device, key, value, shellAttributionSource, recv)
+                val awaitResult = recv.javaClass.methods.firstOrNull {
+                    it.name == "awaitResultNoInterrupt" && it.parameterCount == 1
+                }?.invoke(recv, java.time.Duration.ofSeconds(3))
+                val valueObj = awaitResult?.javaClass?.methods?.firstOrNull {
+                    it.name == "getValue" && it.parameterCount == 1
+                }?.invoke(awaitResult, java.lang.Boolean.FALSE)
+                (valueObj as? Boolean) ?: true
+            } else if (m4 != null) {
+                m4.isAccessible = true
+                m4.invoke(iBluetooth, device, key, value, shellAttributionSource) as? Boolean ?: false
+            } else {
+                val m3 = iBluetooth.javaClass.methods.firstOrNull {
+                    it.name == "setMetadata" && it.parameterCount == 3 &&
+                        it.parameterTypes[0] == android.bluetooth.BluetoothDevice::class.java &&
+                        it.parameterTypes[1] == Int::class.javaPrimitiveType &&
+                        it.parameterTypes[2] == ByteArray::class.java
+                }
+                if (m3 != null) {
+                    m3.isAccessible = true
+                    m3.invoke(iBluetooth, device, key, value) as? Boolean ?: false
+                } else {
+                    val metaMethods = iBluetooth.javaClass.methods.filter { it.name.contains("Metadata", ignoreCase = true) }
+                    Log.w(TAG, "No matching setMetadata on ${iBluetooth.javaClass.name}; candidates=${metaMethods.map { "${it.name}(${it.parameterTypes.joinToString(",") { p -> p.simpleName }})" }}")
+                    false
+                }
+            }
+            Log.i(TAG, "setBluetoothMetadata key=$key mac=$macAddress val=${value.decodeToString()} -> $res")
             res
         } catch (t: Throwable) {
-            Log.e(TAG, "Error in setBluetoothMetadata", t)
+            Log.e(TAG, "Error in setBluetoothMetadata key=$key", t)
             false
         }
     }
 
     override fun getBluetoothMetadata(macAddress: String, key: Int): ByteArray? {
         return try {
-            val bm = systemContext.getSystemService(android.content.Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager
-            val adapter = bm?.adapter ?: return null
-            val device = adapter.getRemoteDevice(macAddress)
-            val getMetadataMethod = device.javaClass.getMethod("getMetadata", Int::class.javaPrimitiveType)
-            getMetadataMethod.invoke(device, key) as? ByteArray
+            val device = createBluetoothDevice(macAddress)
+            val iBluetooth = resolveIBluetoothDirect() ?: return null
+            val m4 = iBluetooth.javaClass.methods.firstOrNull {
+                it.name == "getMetadata" && it.parameterCount == 4 &&
+                    it.parameterTypes[0] == android.bluetooth.BluetoothDevice::class.java &&
+                    it.parameterTypes[1] == Int::class.javaPrimitiveType
+            }
+            if (m4 != null) {
+                m4.isAccessible = true
+                val recvCls = m4.parameterTypes[3]
+                val recv = runCatching { recvCls.getMethod("get").invoke(null) }.getOrNull()
+                    ?: recvCls.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+                m4.invoke(iBluetooth, device, key, shellAttributionSource, recv)
+                val awaitResult = recv.javaClass.methods.firstOrNull {
+                    it.name == "awaitResultNoInterrupt" && it.parameterCount == 1
+                }?.invoke(recv, java.time.Duration.ofSeconds(3))
+                return awaitResult?.javaClass?.methods?.firstOrNull {
+                    it.name == "getValue" && it.parameterCount == 1
+                }?.invoke(awaitResult, null) as? ByteArray
+            }
+            val m3 = iBluetooth.javaClass.methods.firstOrNull {
+                it.name == "getMetadata" && it.parameterCount == 3 &&
+                    it.parameterTypes[0] == android.bluetooth.BluetoothDevice::class.java &&
+                    it.parameterTypes[1] == Int::class.javaPrimitiveType
+            }
+            if (m3 != null) {
+                m3.isAccessible = true
+                return m3.invoke(iBluetooth, device, key, shellAttributionSource) as? ByteArray
+            }
+            null
         } catch (t: Throwable) {
             Log.e(TAG, "Error in getBluetoothMetadata", t)
             null
