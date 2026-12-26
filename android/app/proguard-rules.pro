@@ -22,10 +22,15 @@
 
 -keep class me.kavishdevar.librepods.utils.KotlinModule { *; }
 -keep class me.kavishdevar.librepods.xposed.** { *; }
--keep class me.kavishdevar.librepods.findmy.macadi.NativeAdi { *; }
+-keep class me.kavishdevar.librepods.audio.virtualmic.** { *; }
+-keep class me.kavishdevar.librepods.findmy.AnisetteHeaders { *; }
+-keep class * implements me.kavishdevar.librepods.findmy.AnisetteHeaders { *; }
 -keep class me.kavishdevar.librepods.findmy.FindMyPython { *; }
+-keep class me.kavishdevar.librepods.findmy.OwnerConfigStore { *; }
+-keep class me.kavishdevar.librepods.findmy.macadi.** { *; }
 -keep class com.chaquo.python.** { *; }
 -keep class io.github.libxposed.** { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }
 -keepclassmembers class * {
     native <methods>;
 }
@@ -60,7 +65,8 @@
 -dontwarn androidx.room.**
 -dontwarn androidx.room3.**
 
-# Shizuku UserService (HeadTrackerUserService) & PrivilegedShell reflection (Shizuku.newProcess)
+# Shizuku UserService (HeadTrackerUserService), Binder AIDL & PrivilegedShell reflection (Shizuku.newProcess)
 -keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
 -keep class me.kavishdevar.librepods.core.privileged.** { *; }
 

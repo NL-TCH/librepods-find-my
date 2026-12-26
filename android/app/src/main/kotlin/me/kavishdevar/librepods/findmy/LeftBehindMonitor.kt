@@ -111,6 +111,10 @@ class LeftBehindMonitor(context: Context) {
         private const val LOCATION_UPDATE_INTERVAL_MS = 15_000L
         private const val LOCATION_MIN_DISTANCE_M = 20f
         private const val FRESH_LOCATION_MAX_AGE_MS = 2 * 60_000L
+        private const val EXIT_MAX_ACCURACY_M = 85f
+        private const val EXIT_CONFIRM_MIN_GAP_MS = 8_000L
+        private const val RECENT_CASE_SIGHTING_GRACE_MS = 90_000L
+        private const val UNFILTERED_FALLBACK_AFTER_MS = 5_000L
     }
 
     private val appContext = context.applicationContext
@@ -136,6 +140,10 @@ class LeftBehindMonitor(context: Context) {
     private var lastAnchorRefreshElapsedMs: Long = 0L
     @Volatile
     private var exitTriggerArmed: Boolean = false
+    @Volatile
+    private var consecutiveOutsideCount: Int = 0
+    @Volatile
+    private var firstOutsideElapsedMs: Long = 0L
 
     private var verifyJob: Job? = null
     private var connectedRefreshJob: Job? = null
@@ -606,6 +614,8 @@ class LeftBehindMonitor(context: Context) {
     }
 
     private fun disarmExitTrigger() {
+        consecutiveOutsideCount = 0
+        firstOutsideElapsedMs = 0L
         if (exitTriggerArmed) {
             runCatching { locationManager?.removeUpdates(exitLocationListener) }
             exitTriggerArmed = false
@@ -615,22 +625,74 @@ class LeftBehindMonitor(context: Context) {
 
     private fun handleExitTriggerLocationUpdate(location: Location) {
         if (!exitTriggerArmed || isConnectedNow || !_state.value.enabled) return
-        val anchorLoc = _state.value.lastSeenAnchor?.location ?: return
+        val anchor = _state.value.lastSeenAnchor ?: return
+        val anchorLoc = anchor.location ?: return
         val radius = _state.value.exitRadiusMeters
         val dist = anchorLoc.distanceToMeters(location.latitude, location.longitude)
         _state.value = _state.value.copy(lastDistanceMeters = dist)
 
-        // Schutz gegen ungenaue Funkzellen-Sprünge
-        if (location.hasAccuracy() && location.accuracy > 120f && (dist - location.accuracy) < radius * 0.5f) {
+        // 1) Same-WiFi Guard: Solange das Handy noch mit demselben WLAN verbunden ist wie beim Anker,
+        //    hat der Nutzer den Ort nicht verlassen (jeder >120 m Sprung ist Indoor-Ortungssprung!).
+        val anchorWifi = anchor.wifiSsid
+        val currentWifi = readCurrentWifiSsid()
+        if (!anchorWifi.isNullOrBlank() && anchorWifi.equals(currentWifi, ignoreCase = true)) {
+            if (consecutiveOutsideCount > 0) {
+                consecutiveOutsideCount = 0
+                firstOutsideElapsedMs = 0L
+            }
+            if (dist >= radius) {
+                Log.d(TAG, "Exit-Jump ignoriert (noch im selben WLAN '$currentWifi', dist=${dist.toInt()}m)")
+            }
             return
         }
 
-        if (dist >= radius) {
-            Log.i(TAG, "Exit-Trigger ausgelöst! Distanz=${dist.toInt()}m >= ${radius.toInt()}m")
-            disarmExitTrigger()
-            scope.launch {
-                runVerificationScan(simulated = false, triggerLocation = location)
+        // 2) Ungenaue Indoor-/Funkzellen-Fixes strikt verwerfen (> 85 m Genauigkeit)
+        val locAcc = if (location.hasAccuracy()) location.accuracy else 25f
+        if (locAcc > EXIT_MAX_ACCURACY_M) {
+            Log.d(TAG, "Exit-Fix ignoriert (ungenau: acc=${locAcc.toInt()}m, dist=${dist.toInt()}m)")
+            return
+        }
+
+        // 3) Konservative Untergrenze inkl. Anker- & Fix-Unsicherheit prüfen
+        val combinedUncertainty = locAcc + (anchorLoc.accuracyMeters.coerceIn(0f, 80f) * 0.5f)
+        val conservativeOutside = dist >= radius && (dist - combinedUncertainty) >= (radius * 0.45f)
+        if (!conservativeOutside) {
+            if (dist < radius * 0.85f) {
+                consecutiveOutsideCount = 0
+                firstOutsideElapsedMs = 0L
             }
+            return
+        }
+
+        // 4) Hysterese: 2 aufeinanderfolgende Bestätigungen (mind. 8 s Abstand), damit ein einzelner
+        //    GPS-/Network-Spike niemals einen Fehlalarm auslöst. Ausnahme: sehr präziser Fix (< 25 m)
+        //    mit klarer Entfernung (> 2x Radius, z. B. im Auto).
+        val nowEl = SystemClock.elapsedRealtime()
+        val highConfidenceFarAway = locAcc <= 25f && dist >= radius * 2.0f
+        if (!highConfidenceFarAway) {
+            if (consecutiveOutsideCount == 0) {
+                consecutiveOutsideCount = 1
+                firstOutsideElapsedMs = nowEl
+                Log.i(
+                    TAG,
+                    "Exit-Kandidat #1 (dist=${dist.toInt()}m, acc=${locAcc.toInt()}m, radius=${radius.toInt()}m) – warte auf Bestätigung"
+                )
+                return
+            }
+            if (nowEl - firstOutsideElapsedMs < EXIT_CONFIRM_MIN_GAP_MS) {
+                return
+            }
+        }
+
+        consecutiveOutsideCount = 0
+        firstOutsideElapsedMs = 0L
+        Log.i(
+            TAG,
+            "Exit-Trigger bestätigt! Distanz=${dist.toInt()}m (acc=${locAcc.toInt()}m) >= ${radius.toInt()}m"
+        )
+        disarmExitTrigger()
+        scope.launch {
+            runVerificationScan(simulated = false, triggerLocation = location)
         }
     }
 
@@ -760,6 +822,7 @@ class LeftBehindMonitor(context: Context) {
                 val matchedDetails = ConcurrentHashMap<NearbyTargetKind, String>()
                 val wideChecked = ConcurrentHashMap<String, Boolean>()
                 val rpaCache = ConcurrentHashMap<String, Boolean>()
+                val totalBlePacketsSeen = java.util.concurrent.atomic.AtomicInteger(0)
                 val allFoundSignal = CompletableDeferred<Unit>()
 
                 fun markMatched(kind: NearbyTargetKind, detail: String) {
@@ -771,16 +834,38 @@ class LeftBehindMonitor(context: Context) {
                     }
                 }
 
-                // Aktive Verbindung zählt im Echtbetrieb als Treffer (in der Simulation scannen wir echt per BLE!)
+                // Aktive Verbindung oder sehr frische Case-Sichtung (< 90 s via OwnerKeepAlive/BLEManager)
+                // zählt im Echtbetrieb als Treffer!
                 if (!simulated) {
                     val active = activeAppleDevice()
                     if (active != null && active.connectionState.value == ConnectionState.CONNECTED) {
                         expectedTargets.forEach { markMatched(it, "Aktiv verbunden") }
                     }
+                    val kaState = (appContext as? me.kavishdevar.librepods.LibrePodsApplication)
+                        ?.ownerKeepAliveManager
+                        ?.state
+                        ?.value
+                    if (kaState != null && NearbyTargetKind.CASE in expectedTargets) {
+                        val sightingAgeMs = System.currentTimeMillis() - kaState.lastCaseSightingMs
+                        if (kaState.lastCaseSightingMs > 0L && sightingAgeMs in 0L..RECENT_CASE_SIGHTING_GRACE_MS) {
+                            markMatched(
+                                NearbyTargetKind.CASE,
+                                "Frische Owner/BLE-Sichtung (vor ${sightingAgeMs / 1000}s)"
+                            )
+                        }
+                    }
                 }
+
+                val caseAdvListener =
+                    me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.CaseAdvListener { macUpper, rssi, _ ->
+                        totalBlePacketsSeen.incrementAndGet()
+                        markMatched(NearbyTargetKind.CASE, "BLEManager CaseAdv $macUpper ($rssi dBm)")
+                    }
+                me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.addCaseAdvListener(caseAdvListener)
 
                 val callback = object : ScanCallback() {
                     override fun onScanResult(callbackType: Int, result: ScanResult) {
+                        totalBlePacketsSeen.incrementAndGet()
                         processVerificationPacket(
                             result = result,
                             table = table,
@@ -800,29 +885,45 @@ class LeftBehindMonitor(context: Context) {
                     }
                 }
 
-                val filters = FindMyBeaconMatcher.buildScanFilters()
+                // Kompakter 3-Slot-Hardware-Filter (verhindert Qualcomm APCF-Überlauf); falls nach 5 s
+                // kein einziges Paket ankommt, automatisch ungefiltert neu starten.
+                val filters = FindMyBeaconMatcher.buildNearbyScanFilters()
                 val settings = FindMyBeaconMatcher.buildLowLatencyScanSettings()
+                var switchedToUnfiltered = false
 
                 try {
-                    scanner.startScan(filters, settings, callback)
-                    Log.i(
-                        TAG,
-                        "15s-Ratchet-Verifikations-Scan gestartet (simulated=$simulated, expected=$expectedTargets, macs=${table.byMac.size})"
-                    )
-
-                    val startElapsed = SystemClock.elapsedRealtime()
-                    while (isActive) {
-                        val elapsed = SystemClock.elapsedRealtime() - startElapsed
-                        val remainingMs = (VERIFY_SCAN_DURATION_MS - elapsed).coerceAtLeast(0L)
-                        _state.value = _state.value.copy(
-                            scanSecondsRemaining = ((remainingMs + 999L) / 1000L).toInt()
+                    if (!allFoundSignal.isCompleted) {
+                        scanner.startScan(filters, settings, callback)
+                        Log.i(
+                            TAG,
+                            "15s-Ratchet-Verifikations-Scan gestartet (simulated=$simulated, expected=$expectedTargets, macs=${table.byMac.size})"
                         )
-                        if (remainingMs <= 0L) break
-                        // Wenn alle erwarteten Teile gefunden wurden, nach kurzem Feedback sauber beenden
-                        if (allFoundSignal.isCompleted && elapsed >= 2_500L) break
-                        delay(400L)
+
+                        val startElapsed = SystemClock.elapsedRealtime()
+                        while (isActive) {
+                            val elapsed = SystemClock.elapsedRealtime() - startElapsed
+                            val remainingMs = (VERIFY_SCAN_DURATION_MS - elapsed).coerceAtLeast(0L)
+                            _state.value = _state.value.copy(
+                                scanSecondsRemaining = ((remainingMs + 999L) / 1000L).toInt()
+                            )
+                            if (remainingMs <= 0L) break
+                            // Wenn alle erwarteten Teile gefunden wurden, nach kurzem Feedback sauber beenden
+                            if (allFoundSignal.isCompleted && elapsed >= 2_500L) break
+                            if (!switchedToUnfiltered &&
+                                elapsed >= UNFILTERED_FALLBACK_AFTER_MS &&
+                                totalBlePacketsSeen.get() == 0
+                            ) {
+                                switchedToUnfiltered = true
+                                Log.w(TAG, "15s-Scan: 0 Pakete nach 5 s – wechsle auf ungefilterten BLE-Scan")
+                                runCatching { scanner.stopScan(callback) }
+                                delay(150L)
+                                runCatching { scanner.startScan(null, settings, callback) }
+                            }
+                            delay(400L)
+                        }
                     }
                 } finally {
+                    me.kavishdevar.librepods.core.bluetooth.ble.BLEManager.removeCaseAdvListener(caseAdvListener)
                     runCatching { scanner.stopScan(callback) }
                 }
 
@@ -836,7 +937,8 @@ class LeftBehindMonitor(context: Context) {
                     matchedTargets = matchedSet,
                     missingTargets = missingSet,
                     matchedDetails = detailsSnapshot,
-                    triggerLocation = triggerLocation
+                    triggerLocation = triggerLocation,
+                    totalBlePacketsSeen = totalBlePacketsSeen.get()
                 )
             } finally {
                 _state.value = _state.value.copy(
@@ -923,27 +1025,25 @@ class LeftBehindMonitor(context: Context) {
 
                     FindMyBeaconMatcher.SUBTYPE_PROXIMITY_PAIRING -> {
                         val device = activeAppleDevice()
-                        if (device != null) {
-                            val magicKeys = device.state.value.magicKeys
-                            if (len >= 17 && mfg[payloadStart] == 0x06.toByte()) {
-                                val encKey = magicKeys[MagicKeyType.ENC_KEY]
-                                if (encKey != null) {
-                                    val encrypted = mfg.copyOfRange(payloadStart + 1, payloadStart + 17)
-                                    val pt = FindMyBeaconMatcher.decryptBlock(encrypted, encKey)
-                                    if (pt != null && FindMyBeaconMatcher.decryptsAsValidCasePacket(encrypted, encKey)) {
-                                        (appContext as? me.kavishdevar.librepods.LibrePodsApplication)
-                                            ?.ownerKeepAliveManager
-                                            ?.onCaseAdvDecrypted(pt, macUpper)
-                                        onMatch(NearbyTargetKind.CASE, "Continuity 0x07 Case ($rssi dBm)")
-                                    }
+                        if (len >= 17 && mfg[payloadStart] == 0x06.toByte()) {
+                            val encKey = device?.state?.value?.magicKeys?.get(MagicKeyType.ENC_KEY)
+                                ?: loadPersistedEncKey()
+                            if (encKey != null) {
+                                val encrypted = mfg.copyOfRange(payloadStart + 1, payloadStart + 17)
+                                val pt = FindMyBeaconMatcher.decryptBlock(encrypted, encKey)
+                                if (pt != null && FindMyBeaconMatcher.decryptsAsValidCasePacket(encrypted, encKey)) {
+                                    (appContext as? me.kavishdevar.librepods.LibrePodsApplication)
+                                        ?.ownerKeepAliveManager
+                                        ?.onCaseAdvDecrypted(pt, macUpper)
+                                    onMatch(NearbyTargetKind.CASE, "Continuity 0x07 Case ($rssi dBm)")
                                 }
-                            } else if (FindMyBeaconMatcher.isVerifiedDeviceRpa(macUpper, device, rpaCache)) {
-                                // Verifizierte AirPods-RPA: nur als Bud-Fallback, wenn nicht getrennte Bud-Keys fehlen
-                                val outBuds = listOf(NearbyTargetKind.LEFT_BUD, NearbyTargetKind.RIGHT_BUD)
-                                    .filter { FindMyBeaconMatcher.isBudOutOfCase(FindMyBeaconMatcher.componentStatusOf(device, it)) }
-                                if (outBuds.size == 1) {
-                                    onMatch(outBuds.first(), "Continuity 0x07 RPA ($rssi dBm)")
-                                }
+                            }
+                        } else if (device != null && FindMyBeaconMatcher.isVerifiedDeviceRpa(macUpper, device, rpaCache)) {
+                            // Verifizierte AirPods-RPA: nur als Bud-Fallback, wenn nicht getrennte Bud-Keys fehlen
+                            val outBuds = listOf(NearbyTargetKind.LEFT_BUD, NearbyTargetKind.RIGHT_BUD)
+                                .filter { FindMyBeaconMatcher.isBudOutOfCase(FindMyBeaconMatcher.componentStatusOf(device, it)) }
+                            if (outBuds.size == 1) {
+                                onMatch(outBuds.first(), "Continuity 0x07 RPA ($rssi dBm)")
                             }
                         }
                     }
@@ -995,13 +1095,24 @@ class LeftBehindMonitor(context: Context) {
         }
     }
 
+    private fun loadPersistedEncKey(): ByteArray? {
+        val hex = appContext.getSharedPreferences("owner_keep_alive_prefs", Context.MODE_PRIVATE)
+            .getString("persisted_enc_key_hex", null)
+            ?.takeIf { it.length == 32 }
+            ?: return null
+        return runCatching {
+            ByteArray(16) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+        }.getOrNull()
+    }
+
     private suspend fun evaluateVerificationResult(
         simulated: Boolean,
         expectedTargets: Set<NearbyTargetKind>,
         matchedTargets: Set<NearbyTargetKind>,
         missingTargets: Set<NearbyTargetKind>,
         matchedDetails: Map<NearbyTargetKind, String>,
-        triggerLocation: Location?
+        triggerLocation: Location?,
+        totalBlePacketsSeen: Int
     ) {
         val now = System.currentTimeMillis()
         val anchor = _state.value.lastSeenAnchor
@@ -1069,10 +1180,67 @@ class LeftBehindMonitor(context: Context) {
             return
         }
 
+        // Schutz gegen Fehlalarme im Echtbetrieb:
+        // 1) Noch im selben WLAN wie beim Anker -> Indoor-GPS-Sprung, kein Verlassen!
+        val currentWifi = readCurrentWifiSsid()
+        if (!simulated && !anchor?.wifiSsid.isNullOrBlank() &&
+            anchor?.wifiSsid.equals(currentWifi, ignoreCase = true)
+        ) {
+            val summary = "Fehlalarm unterdrückt: Weiterhin im selben WLAN „$currentWifi“ wie der Anker."
+            val outcome = LeftBehindScanOutcome(
+                timestampMs = now,
+                simulated = false,
+                expectedTargets = expectedTargets,
+                matchedTargets = matchedTargets,
+                missingTargets = missingTargets,
+                matchedDetails = matchedDetails,
+                suppressedBySafeZone = "WLAN $currentWifi",
+                alerted = false,
+                summary = summary
+            )
+            store.saveLastOutcome(outcome)
+            _state.value = _state.value.copy(
+                lastScanOutcome = outcome,
+                triggerDetail = "Im selben WLAN ($currentWifi) – kein Alarm"
+            )
+            if (!isConnectedNow && _state.value.enabled) rearmExitTrigger()
+            Log.i(TAG, summary)
+            return
+        }
+
+        // 2) Wenn der 15s-BLE-Scan im Hintergrund buchstäblich 0 Pakete von irgendeinem Gerät erhielt,
+        //    hat Android/ColorOS den Hintergrund-BLE-Scan gedrosselt -> keinen blinden Fehlalarm auslösen!
+        if (!simulated && totalBlePacketsSeen == 0 && matchedTargets.isEmpty()) {
+            val summary = "Verifikation übersprungen: BLE-Scan lieferte 0 Pakete (System-Drosselung im Hintergrund) – Fehlalarm verhindert."
+            val outcome = LeftBehindScanOutcome(
+                timestampMs = now,
+                simulated = false,
+                expectedTargets = expectedTargets,
+                matchedTargets = emptySet(),
+                missingTargets = missingTargets,
+                matchedDetails = emptyMap(),
+                suppressedBySafeZone = null,
+                alerted = false,
+                summary = summary
+            )
+            store.saveLastOutcome(outcome)
+            _state.value = _state.value.copy(
+                lastScanOutcome = outcome,
+                triggerDetail = "BLE-Scan gedrosselt (0 Pakete) – erneut scharf"
+            )
+            if (!isConnectedNow && _state.value.enabled) rearmExitTrigger()
+            Log.w(TAG, summary)
+            return
+        }
+
         // Fall B: Mindestens ein erwartetes Teil fehlt (Case oder einzelner Bud)!
         val matchingZone = findMatchingSafeZone(
             anchor?.location,
             anchor?.wifiSsid,
+            _state.value.safeZones
+        ) ?: findMatchingSafeZone(
+            currentScanLoc,
+            currentWifi,
             _state.value.safeZones
         )
         if (matchingZone != null) {

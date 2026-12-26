@@ -1123,7 +1123,7 @@ private fun ColorOsAirPodsSettingsScreen(
                     }
                     item {
                         ArrowPreference(
-                            title = loc("About & Version", "Info & Version"),
+                            title = loc("About & Firmware Update", "Info & Firmware-Update"),
                             onClick = { activeSubpage = SUBPAGE_VERSION_INFO }
                         )
                     }
@@ -1160,9 +1160,10 @@ private fun ColorOsAirPodsSettingsScreen(
                 CouiCardSection {
                     if (modelAndFw.isNotBlank()) {
                         item {
-                            BasicComponent(
+                            ArrowPreference(
                                 title = loc("Model & Firmware", "Modell & Firmware"),
-                                summary = modelAndFw
+                                summary = modelAndFw,
+                                onClick = { activeSubpage = SUBPAGE_VERSION_INFO }
                             )
                         }
                     }

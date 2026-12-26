@@ -103,6 +103,36 @@ class AACPManager(private val device: AppleDevice) {
     var gapaCertificates: Map<String, ByteArray> = emptyMap()
         private set
 
+    /** Listener für eingehende UARP-Nachrichten (AACP Opcode 0x4F, rein lesend für Firmware-Check). */
+    private val uarpListeners = java.util.concurrent.CopyOnWriteArraySet<(ByteArray) -> Unit>()
+
+    fun addUarpListener(listener: (ByteArray) -> Unit) {
+        uarpListeners.add(listener)
+    }
+
+    fun removeUarpListener(listener: (ByteArray) -> Unit) {
+        uarpListeners.remove(listener)
+    }
+
+    /**
+     * Sendet eine einzelne UARP-L3-Nachricht über AACP Opcode `0x4F` (`UARP_DATA`):
+     * `04 00 04 00 4F 00 [len u16 LE] [uarpMessage]`.
+     */
+    fun sendUarpMessage(uarpMessage: ByteArray): Boolean {
+        val len = uarpMessage.size
+        val frame = ByteArray(8 + len)
+        frame[0] = 0x04
+        frame[1] = 0x00
+        frame[2] = 0x04
+        frame[3] = 0x00
+        frame[4] = MessageOpcode.UARP_DATA.value
+        frame[5] = 0x00
+        frame[6] = (len and 0xFF).toByte()
+        frame[7] = ((len ushr 8) and 0xFF).toByte()
+        System.arraycopy(uarpMessage, 0, frame, 8, len)
+        return sendRawPacket(frame)
+    }
+
     private val rtBuddyManager = RTBuddyManager(::sendPacket)
 
     private suspend fun sendDelayedInitPackets() {
@@ -626,6 +656,21 @@ class AACPManager(private val device: AppleDevice) {
 
             MessageOpcode.GAPA_CHALLENGE -> {
                 handleGapaResponse(packet.copyOfRange(6, packet.size))
+            }
+
+            MessageOpcode.UARP_DATA -> {
+                if (packet.size >= 8) {
+                    val declaredLen = (packet[6].toInt() and 0xFF) or
+                        ((packet[7].toInt() and 0xFF) shl 8)
+                    val available = (packet.size - 8).coerceAtLeast(0)
+                    val msgLen = if (declaredLen in 1..available) declaredLen else available
+                    if (msgLen > 0) {
+                        val uarpMsg = packet.copyOfRange(8, 8 + msgLen)
+                        uarpListeners.forEach { listener ->
+                            runCatching { listener(uarpMsg) }
+                        }
+                    }
+                }
             }
 
             else -> {

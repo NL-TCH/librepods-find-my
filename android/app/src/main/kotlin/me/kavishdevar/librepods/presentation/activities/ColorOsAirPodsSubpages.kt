@@ -1,20 +1,35 @@
 package me.kavishdevar.librepods.presentation.activities
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.suqi8.coui.kmp.basic.BasicComponent
+import io.github.suqi8.coui.kmp.basic.BasicComponentDefaults
+import io.github.suqi8.coui.kmp.basic.Button
+import io.github.suqi8.coui.kmp.basic.ButtonDefaults
+import io.github.suqi8.coui.kmp.basic.Card
 import io.github.suqi8.coui.kmp.basic.Text
 import io.github.suqi8.coui.kmp.preference.RadioButtonLocation
 import io.github.suqi8.coui.kmp.preference.RadioButtonPreference
@@ -29,6 +44,10 @@ import me.kavishdevar.librepods.core.bluetooth.att.ATTHandle
 import me.kavishdevar.librepods.core.data.StemAction
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.ConnectionState
+import me.kavishdevar.librepods.firmware.AirPodsFirmwareChecker
+import me.kavishdevar.librepods.firmware.ComponentFirmwareStatus
+import me.kavishdevar.librepods.firmware.FirmwareCheckResult
+import me.kavishdevar.librepods.presentation.utils.LocalDebugMode
 import java.util.Locale
 
 internal const val SUBPAGE_PRESS_AND_HOLD = "press_and_hold"
@@ -533,8 +552,201 @@ private fun HearingProtectionSubpage(device: AppleDevice) {
 
 @Composable
 private fun VersionInfoSubpage(device: AppleDevice, isDe: Boolean) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val colors = COUITheme.colorScheme
     val metadata by device.metadata.collectAsState()
+    val connState by device.connectionState.collectAsState()
     fun loc(en: String, de: String) = if (isDe) de else en
+
+    var isChecking by remember { mutableStateOf(false) }
+    var checkResult by remember { mutableStateOf<FirmwareCheckResult?>(null) }
+
+    fun runCheck(forceRefresh: Boolean) {
+        if (isChecking) return
+        isChecking = true
+        scope.launch {
+            try {
+                checkResult = AirPodsFirmwareChecker.checkFirmware(
+                    context = context,
+                    device = device,
+                    fallbackMetadata = metadata,
+                    macKey = device.macAddress.value,
+                    forceCatalogRefresh = forceRefresh
+                )
+            } finally {
+                isChecking = false
+            }
+        }
+    }
+
+    LaunchedEffect(device.macAddress, connState) {
+        runCheck(forceRefresh = false)
+    }
+
+    // Firmware Update Check Card
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 14.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            val res = checkResult
+            when {
+                isChecking -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.primary
+                        )
+                        Text(
+                            text = loc(
+                                "Checking AirPods & Case firmware…",
+                                "AirPods- & Case-Firmware wird geprüft…"
+                            ),
+                            style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.labelPrimary
+                        )
+                    }
+                }
+                res?.anyUpdateAvailable == true -> {
+                    val target = res.buds.latestBuild ?: res.case?.latestBuild ?: ""
+                    Text(
+                        text = loc("Firmware Update Available", "Firmware-Update verfügbar"),
+                        style = COUITheme.textStyles.headlineXS,
+                        color = colors.primary
+                    )
+                    Text(
+                        text = loc(
+                            "Apple firmware $target is available. To update, place both AirPods in the Charging Case, connect the Case to power, and keep it connected to an Apple device for about 30 minutes.",
+                            "Apple-Firmware $target ist verfügbar. Zum Aktualisieren lege beide AirPods ins Ladecase, schließe das Case an den Strom an und lasse es ca. 30 Minuten mit einem Apple-Gerät verbunden."
+                        ),
+                        style = COUITheme.textStyles.bodyS,
+                        color = colors.labelSecondary
+                    )
+                }
+                res?.errorMessage != null -> {
+                    Text(
+                        text = loc("Update Check Unavailable", "Update-Prüfung nicht verfügbar"),
+                        style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.error
+                    )
+                    Text(
+                        text = res.errorMessage,
+                        style = COUITheme.textStyles.bodyS,
+                        color = colors.labelSecondary
+                    )
+                }
+                res?.allUpToDate == true -> {
+                    val latest = res.buds.latestBuild ?: res.case?.latestBuild
+                    Text(
+                        text = loc("Firmware Up to Date", "Firmware ist aktuell"),
+                        style = COUITheme.textStyles.headlineXS,
+                        color = colors.green
+                    )
+                    Text(
+                        text = if (latest != null) {
+                            loc(
+                                "Your ${res.modelName} are running the latest Apple firmware ($latest).",
+                                "Deine ${res.modelName} nutzen die neueste Apple-Firmware ($latest)."
+                            )
+                        } else {
+                            loc(
+                                "Your ${res.modelName} are up to date.",
+                                "Deine ${res.modelName} sind auf dem neuesten Stand."
+                            )
+                        },
+                        style = COUITheme.textStyles.bodyS,
+                        color = colors.labelSecondary
+                    )
+                }
+                else -> {
+                    Text(
+                        text = loc("Firmware Update Check", "Firmware-Update-Prüfung"),
+                        style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.labelPrimary
+                    )
+                    Text(
+                        text = loc(
+                            "Connect your AirPods to read Buds & Case firmware and check Apple's catalog.",
+                            "Verbinde deine AirPods, um die Firmware von Buds & Case mit Apples Katalog abzugleichen."
+                        ),
+                        style = COUITheme.textStyles.bodyS,
+                        color = colors.labelSecondary
+                    )
+                }
+            }
+
+            if (!isChecking) {
+                Button(
+                    onClick = { runCheck(forceRefresh = true) },
+                    colors = ButtonDefaults.buttonColorsPrimary(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(loc("Check for Updates", "Nach Updates suchen"))
+                }
+            }
+        }
+    }
+
+    // Buds & Case Firmware Breakdown
+    checkResult?.let { res ->
+        fun formatSummary(c: ComponentFirmwareStatus): String = buildString {
+            val cur = c.installedBuild ?: loc("Unknown", "Unbekannt")
+            append(loc("Installed: $cur", "Installiert: $cur"))
+            if (!c.installedDetail.isNullOrBlank() && c.installedDetail != cur) {
+                append(" (${c.installedDetail})")
+            }
+            if (!c.latestBuild.isNullOrBlank()) {
+                append(loc(" · Latest: ${c.latestBuild}", " · Aktuell: ${c.latestBuild}"))
+            }
+            when {
+                c.updateAvailable -> append(loc(" · Update available", " · Update verfügbar"))
+                c.isUpToDate -> append(loc(" · Up to date", " · Aktuell"))
+            }
+        }
+
+        CouiCardSection(title = loc("Firmware Status", "Firmware-Status")) {
+            item {
+                BasicComponent(
+                    title = res.buds.title,
+                    titleColor = if (res.buds.updateAvailable) {
+                        BasicComponentDefaults.titleColor(color = colors.primary)
+                    } else {
+                        BasicComponentDefaults.titleColor()
+                    },
+                    summary = formatSummary(res.buds)
+                )
+            }
+            res.case?.let { caseInfo ->
+                item {
+                    BasicComponent(
+                        title = loc("Charging Case", "Ladecase"),
+                        titleColor = if (caseInfo.updateAvailable) {
+                            BasicComponentDefaults.titleColor(color = colors.primary)
+                        } else {
+                            BasicComponentDefaults.titleColor()
+                        },
+                        summary = buildString {
+                            append(formatSummary(caseInfo))
+                            if (!caseInfo.hint.isNullOrBlank()) {
+                                append("\n")
+                                append(caseInfo.hint)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
 
     CouiCardSection(title = loc("Device", "Gerät")) {
         item {
@@ -577,20 +789,46 @@ private fun VersionInfoSubpage(device: AppleDevice, isDe: Boolean) {
         }
     }
 
-    CouiCardSection(title = stringResource(R.string.version)) {
-        if (metadata.version3.isNotBlank()) {
-            item {
-                BasicComponent(title = "Firmware (v3)", summary = metadata.version3)
-            }
-        }
-        if (metadata.version1.isNotBlank()) {
-            item {
-                BasicComponent(title = "Version 1", summary = metadata.version1)
-            }
-        }
-        if (metadata.version2.isNotBlank()) {
-            item {
-                BasicComponent(title = "Version 2", summary = metadata.version2)
+    val debugMode = LocalDebugMode.current
+    if (debugMode) {
+        val liveLogs by AirPodsFirmwareChecker.liveLogs.collectAsState()
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 14.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Live Debug Log (${liveLogs.size})",
+                        style = COUITheme.textStyles.bodyL.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.labelPrimary
+                    )
+                    Button(
+                        onClick = { AirPodsFirmwareChecker.clearLogs() }
+                    ) {
+                        Text("Clear")
+                    }
+                }
+                SelectionContainer {
+                    Text(
+                        text = if (liveLogs.isEmpty()) "No log entries yet." else liveLogs.joinToString("\n"),
+                        style = COUITheme.textStyles.bodyXS.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        ),
+                        color = colors.labelSecondary
+                    )
+                }
             }
         }
     }

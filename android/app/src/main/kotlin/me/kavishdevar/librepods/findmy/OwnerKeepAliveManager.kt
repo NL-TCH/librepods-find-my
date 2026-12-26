@@ -157,6 +157,8 @@ class OwnerKeepAliveManager(context: Context) {
         val UUID_CHAR_BATTERY_POWER_STATE: UUID = UUID.fromString("00002a1a-0000-1000-8000-00805f9b34fb")
         val UUID_SVC_FD44: UUID = UUID.fromString("0000fd44-0000-1000-8000-00805f9b34fb")
         val UUID_CHAR_OWNER_CONFIG: UUID = UUID.fromString("4f860002-943b-49ef-bed4-2f730304427a")
+        val UUID_SVC_UARP: UUID = UUID.fromString("4715650b-5e9d-4ac2-b898-a4fc0aa5df78")
+        val UUID_CHAR_UARP: UUID = UUID.fromString("94110001-6d9b-4225-a4f1-6a4a7f01b0de")
         val UUID_CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         private val CMD_GET_MULTI_STATUS = byteArrayOf(0x01, 0x09, 0x02)
@@ -1871,6 +1873,450 @@ class OwnerKeepAliveManager(context: Context) {
         }
         teardownGattOnly()
         return res
+    }
+
+    /**
+     * Strictly **READ-ONLY** Charging Case firmware query over the encrypted Owner BLE GATT link
+     * using the Case's native UARP-over-GATT characteristic (`4715650b` / `94110001`).
+     *
+     * Sends only `Sync (0x00)`, `VersionDiscovery (0x01)`, and `AccessoryInfoRequest (0x03, tag 5)`.
+     * Returns `[major, minor, release, build]` (e.g. `[9, 1, 47, 0]` for `9B47`), or `null` if
+     * Owner BLE GATT is not armed or the Case is out of range.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun readCaseFirmwareOverOwnerGatt(
+        onLog: ((String) -> Unit)? = null
+    ): IntArray? {
+        fun log(msg: String) {
+            Log.i(TAG, "[CaseUARP] $msg")
+            onLog?.invoke("[CaseGATT] $msg")
+        }
+
+        if (!me.kavishdevar.librepods.utils.XposedState.isVendorIdHookEnabled) {
+            log("Skipped: Act as an Apple device (vendor_id_hook) is OFF")
+            return null
+        }
+        val adapter = bluetoothManager?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            log("Skipped: Bluetooth adapter unavailable/off")
+            return null
+        }
+        if (!hasRequiredBluetoothPermissions()) {
+            log("Skipped: missing BLUETOOTH_SCAN/CONNECT permission")
+            return null
+        }
+
+        val (armed, table) = withContext(Dispatchers.IO) {
+            checkOwnerBridgeArmed() to getFreshBeaconTable(forceRefresh = false)
+        }
+        log("Prereqs: ownerBridgeArmed=$armed hasBeaconKeys=${table.hasKeys} derivedMacs=${table.byMac.size}")
+        if (!armed || !table.hasKeys) return null
+
+        val lease = CaseGattCoordinator.acquire(
+            owner = "CaseFirmwareRead",
+            priority = CaseGattCoordinator.Priority.USER_HIGH,
+            waitTimeoutMs = 5_000L
+        )
+        if (lease == null) {
+            log("Could not acquire CaseGattCoordinator lease (held by ${CaseGattCoordinator.currentOwner()})")
+            return null
+        }
+
+        try {
+            // 1. Fast path: if we already have a recent verified/persisted Case MAC, try connecting
+            // directly first (sub-second, immune to BLE scan crowd drops — same as CaseChargingSoundsController!)
+            val nowMs = System.currentTimeMillis()
+            val recentMac = loadPersistedLastTargetMac(nowMs)
+            if (recentMac != null) {
+                val dev = remoteLeDevice(adapter, recentMac, addressType = 1)
+                if (dev != null) {
+                    val fastCands = withContext(Dispatchers.Default) {
+                        deriveRotatingCaseLtkCandidates(table, recentMac, -1)
+                    }
+                    log("Fast direct reuse on recent Case MAC $recentMac (ltks=${fastCands.take(3).joinToString { it.step.toString() }})")
+                    for (cand in fastCands.take(3)) {
+                        val outcome = executeCaseUarpReadSession(
+                            macUpper = recentMac,
+                            fallbackDevice = dev,
+                            cand = cand,
+                            connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
+                            log = ::log
+                        )
+                        if (outcome.versionQuad != null) {
+                            saveLearnedOwnerStep(cand.step)
+                            persistLastTargetMac(recentMac, System.currentTimeMillis())
+                            return outcome.versionQuad
+                        }
+                        if (outcome.fatal) break
+                        if (!outcome.connectedOnMac) {
+                            log("Recent MAC $recentMac did not answer connect – falling back to BLE scan…")
+                            break
+                        }
+                        delay(420L)
+                    }
+                }
+            }
+
+            // 2. BLE scan fallback (handles rotated MACs)
+            val directProbes = withContext(Dispatchers.Default) {
+                buildDirectRatchetCaseProbes(table)
+            }
+            log("Scanning for Case beacon (6s)…")
+            val hit = scanForCaseHit(table, backgroundMode = false) {}
+            if (hit != null) {
+                log("Scan matched Case ${hit.macUpper} (step=${hit.matchedStep}, rssi=${hit.rssi} dBm, mode=${hit.mode.label})")
+                val cands = withContext(Dispatchers.Default) {
+                    deriveRotatingCaseLtkCandidates(table, hit.macUpper, hit.matchedStep)
+                }
+                log("LTK candidates: ${cands.take(4).joinToString { "${it.step}(${it.label})" }}")
+                for (cand in cands.take(4)) {
+                    val outcome = executeCaseUarpReadSession(
+                        macUpper = hit.macUpper,
+                        fallbackDevice = hit.device,
+                        cand = cand,
+                        connectTimeoutMs = GATT_CONNECT_TIMEOUT_MS,
+                        log = ::log
+                    )
+                    if (outcome.versionQuad != null) {
+                        saveLearnedOwnerStep(cand.step)
+                        persistLastTargetMac(hit.macUpper, System.currentTimeMillis())
+                        return outcome.versionQuad
+                    }
+                    if (outcome.fatal) break
+                    delay(450L)
+                }
+            } else {
+                val remainingProbes = directProbes.filterNot { it.macUpper.equals(recentMac, ignoreCase = true) }
+                log("BLE scan missed Case; trying direct ratchet probes: ${remainingProbes.joinToString { "${it.macUpper}@${it.step}(${it.label})" }}")
+                for (probe in remainingProbes.take(3)) {
+                    val dev = remoteLeDevice(adapter, probe.macUpper, addressType = 1) ?: continue
+                    val outcome = executeCaseUarpReadSession(
+                        macUpper = probe.macUpper,
+                        fallbackDevice = dev,
+                        cand = DerivedCaseLtk(probe.step, probe.label, probe.ltk),
+                        connectTimeoutMs = DIRECT_CONNECT_TIMEOUT_MS,
+                        log = ::log
+                    )
+                    if (outcome.versionQuad != null) {
+                        saveLearnedOwnerStep(probe.step)
+                        persistLastTargetMac(probe.macUpper, System.currentTimeMillis())
+                        return outcome.versionQuad
+                    }
+                    if (outcome.connectedOnMac) {
+                        log("Connected on ${probe.macUpper} but LTK step=${probe.step} rejected; trying adjacent steps…")
+                        val retryCands = withContext(Dispatchers.Default) {
+                            deriveRotatingCaseLtkCandidates(table, probe.macUpper, -1)
+                                .filter { it.step != probe.step }
+                                .take(4)
+                        }
+                        for (cand in retryCands) {
+                            delay(450L)
+                            val r2 = executeCaseUarpReadSession(
+                                macUpper = probe.macUpper,
+                                fallbackDevice = dev,
+                                cand = cand,
+                                connectTimeoutMs = GATT_CONNECT_TIMEOUT_MS,
+                                log = ::log
+                            )
+                            if (r2.versionQuad != null) {
+                                saveLearnedOwnerStep(cand.step)
+                                persistLastTargetMac(probe.macUpper, System.currentTimeMillis())
+                                return r2.versionQuad
+                            }
+                            if (r2.fatal) break
+                        }
+                        break
+                    }
+                    delay(400L)
+                }
+            }
+            log("All Case GATT UARP attempts finished without firmware version.")
+            return null
+        } finally {
+            stopScanOnly()
+            teardownGattOnly()
+            CaseGattCoordinator.release(lease)
+        }
+    }
+
+    private data class UarpGattReadOutcome(
+        val versionQuad: IntArray? = null,
+        val connectedOnMac: Boolean = false,
+        val fatal: Boolean = false
+    )
+
+    @SuppressLint("MissingPermission")
+    private suspend fun executeCaseUarpReadSession(
+        macUpper: String,
+        fallbackDevice: BluetoothDevice,
+        cand: DerivedCaseLtk,
+        connectTimeoutMs: Long,
+        log: (String) -> Unit
+    ): UarpGattReadOutcome {
+        val staged = withContext(Dispatchers.IO) {
+            OwnerConfigStore.updateRandomSlot(mac = macUpper, ltk = cand.ltk, reverse = false)
+        }
+        if (!staged) {
+            log("OwnerConfigStore.updateRandomSlot failed for $macUpper")
+            return UarpGattReadOutcome(fatal = true)
+        }
+        log("Staged LTK step=${cand.step} (${cand.label}, hash=${fnv1aHex(cand.ltk)}) -> connecting $macUpper")
+
+        val adapter = bluetoothManager?.adapter
+        val leDevice = if (adapter != null) {
+            remoteLeDevice(adapter, macUpper, addressType = 1) ?: fallbackDevice
+        } else {
+            fallbackDevice
+        }
+
+        val connectedDeferred = CompletableDeferred<Boolean>()
+        val outcome = CompletableDeferred<UarpGattReadOutcome>()
+        var sawConnected = false
+        var uarpChar: BluetoothGattCharacteristic? = null
+        val rxBuf = java.io.ByteArrayOutputStream()
+
+        // Strictly serialized GATT write + indication queue (prevents ERROR_GATT_WRITE_REQUEST_BUSY=201!)
+        val msgSync = byteArrayOf(0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01)
+        val msgVerReq = byteArrayOf(0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x06)
+        val msgInfoTag5 = byteArrayOf(0x01, 0x00, 0x03, 0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00, 0x05)
+        var stage = 0 // 0=Sync, 1=VerReq, 2=InfoTag5
+        var writeInFlight = false
+        var waitingForResponse = false
+        var pendingNextWrite: ByteArray? = null
+
+        fun readU16(b: ByteArray, o: Int) = ((b[o].toInt() and 0xFF) shl 8) or (b[o + 1].toInt() and 0xFF)
+        fun readU32(b: ByteArray, o: Int) =
+            ((b[o].toInt() and 0xFF) shl 24) or
+                ((b[o + 1].toInt() and 0xFF) shl 16) or
+                ((b[o + 2].toInt() and 0xFF) shl 8) or
+                (b[o + 3].toInt() and 0xFF)
+
+        fun sendOrQueueUarpWrite(gatt: BluetoothGatt, payload: ByteArray, label: String) {
+            val ch = uarpChar ?: return
+            if (writeInFlight) {
+                pendingNextWrite = payload
+                log("Queued TX $label (waiting for onCharacteristicWrite)")
+                return
+            }
+            writeInFlight = true
+            waitingForResponse = true
+            val rc = writeCharValue(gatt, ch, payload)
+            log("TX $label: ${payload.toSpacedHex()} (rc=$rc)")
+            if (rc != BluetoothStatusCodes.SUCCESS) {
+                writeInFlight = false
+                outcome.complete(UarpGattReadOutcome(connectedOnMac = true))
+            }
+        }
+
+        var servicesStarted = false
+
+        fun startServiceDiscoveryOnce(gatt: BluetoothGatt) {
+            if (servicesStarted || gatt !== activeGatt || outcome.isCompleted) return
+            servicesStarted = true
+            gatt.discoverServices()
+        }
+
+        val gattCb = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                handler.post {
+                    if (gatt !== activeGatt || outcome.isCompleted) return@post
+                    log("GATT state=$newState status=0x${status.toString(16)}")
+                    if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                        sawConnected = true
+                        connectedDeferred.complete(true)
+                        runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+                        // Request MTU 247 BEFORE discovering/reading UARP: InfoResp(tag=5) is 33 bytes
+                        // and gets truncated at 20 bytes on Android's default 23-byte ATT MTU!
+                        val mtuRequested = runCatching { gatt.requestMtu(247) }.getOrDefault(false)
+                        log("requestMtu(247) -> $mtuRequested")
+                        if (mtuRequested) {
+                            handler.postDelayed({ startServiceDiscoveryOnce(gatt) }, 700L)
+                        } else {
+                            startServiceDiscoveryOnce(gatt)
+                        }
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        connectedDeferred.complete(false)
+                        outcome.complete(UarpGattReadOutcome(connectedOnMac = sawConnected))
+                    }
+                }
+            }
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                handler.post {
+                    if (gatt !== activeGatt || outcome.isCompleted) return@post
+                    log("onMtuChanged mtu=$mtu status=0x${status.toString(16)}")
+                    startServiceDiscoveryOnce(gatt)
+                }
+            }
+
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                handler.post {
+                    if (gatt !== activeGatt || outcome.isCompleted) return@post
+                    log("onServicesDiscovered status=0x${status.toString(16)} (${gatt.services.size} services)")
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        outcome.complete(UarpGattReadOutcome(connectedOnMac = true))
+                        return@post
+                    }
+                    val ch = gatt.getService(UUID_SVC_UARP)?.getCharacteristic(UUID_CHAR_UARP)
+                    val cccd = ch?.getDescriptor(UUID_CCCD)
+                    if (ch == null || cccd == null) {
+                        val svcs = gatt.services.joinToString { shortUuid(it.uuid) }
+                        log("Service 4715650B/94110001 missing (found: $svcs)")
+                        outcome.complete(UarpGattReadOutcome(connectedOnMac = true, fatal = true))
+                        return@post
+                    }
+                    uarpChar = ch
+                    gatt.setCharacteristicNotification(ch, true)
+                    handler.postDelayed({
+                        if (gatt !== activeGatt || outcome.isCompleted) return@postDelayed
+                        val rc = writeDescriptorValue(gatt, cccd, BluetoothGattDescriptor.ENABLE_INDICATION_VALUE)
+                        log("TX CCCD 94110001 = 02 00 (rc=$rc)")
+                        if (rc != BluetoothStatusCodes.SUCCESS) {
+                            outcome.complete(UarpGattReadOutcome(connectedOnMac = true))
+                        }
+                    }, 150L)
+                }
+            }
+
+            override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+                handler.post {
+                    if (gatt !== activeGatt || outcome.isCompleted) return@post
+                    log("onDescriptorWrite status=0x${status.toString(16)}")
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        outcome.complete(UarpGattReadOutcome(connectedOnMac = true))
+                        return@post
+                    }
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            OwnerConfigStore.updateRandomMac("00:00:00:00:00:00")
+                        }
+                        if (gatt !== activeGatt || outcome.isCompleted) return@launch
+                        stage = 0
+                        sendOrQueueUarpWrite(gatt, msgSync, "Sync")
+                    }
+                }
+            }
+
+            override fun onCharacteristicWrite(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                status: Int
+            ) {
+                handler.post {
+                    if (gatt !== activeGatt || outcome.isCompleted) return@post
+                    writeInFlight = false
+                    log("onCharacteristicWrite status=0x${status.toString(16)}")
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        outcome.complete(UarpGattReadOutcome(connectedOnMac = true))
+                        return@post
+                    }
+                    val queued = pendingNextWrite
+                    if (queued != null) {
+                        pendingNextWrite = null
+                        val lbl = when (stage) {
+                            1 -> "VersionDiscovery(queued)"
+                            2 -> "InfoTag5(queued)"
+                            else -> "Next(queued)"
+                        }
+                        sendOrQueueUarpWrite(gatt, queued, lbl)
+                    }
+                }
+            }
+
+            @Suppress("DEPRECATION")
+            @Deprecated("Deprecated in Java")
+            override fun onCharacteristicChanged(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic
+            ) {
+                handleUarpInd(gatt, characteristic.value?.copyOf() ?: return)
+            }
+
+            override fun onCharacteristicChanged(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                value: ByteArray
+            ) {
+                handleUarpInd(gatt, value.copyOf())
+            }
+
+            private fun handleUarpInd(gatt: BluetoothGatt, raw: ByteArray) {
+                handler.post {
+                    if (gatt !== activeGatt || outcome.isCompleted || raw.size < 2) return@post
+                    log("RX 94110001 (${raw.size}B): ${raw.toSpacedHex()}")
+                    val fragHdr = raw[0].toInt() and 0xFF
+                    rxBuf.write(raw, 1, raw.size - 1)
+                    if ((fragHdr and 0x01) == 0) {
+                        log("Buffered fragment (hdr=0x%02X, total=${rxBuf.size()}B)".format(fragHdr))
+                        return@post
+                    }
+
+                    val msg = rxBuf.toByteArray()
+                    rxBuf.reset()
+                    if (msg.size < 6) {
+                        log("Short assembled UARP msg (${msg.size}B)")
+                        return@post
+                    }
+                    val type = readU16(msg, 0)
+                    val payloadLen = readU16(msg, 2)
+                    waitingForResponse = false
+                    log("UARP RX type=0x%04X payloadLen=$payloadLen total=${msg.size}B".format(type))
+
+                    when (type) {
+                        0x0000 -> if (stage == 0) {
+                            stage = 1
+                            sendOrQueueUarpWrite(gatt, msgVerReq, "VersionDiscovery")
+                        }
+                        0x0002 -> if (stage == 1) {
+                            val ver = if (msg.size >= 10) readU16(msg, 8) else -1
+                            log("Case UARP negotiated protocol v$ver")
+                            stage = 2
+                            sendOrQueueUarpWrite(gatt, msgInfoTag5, "InfoTag5")
+                        }
+                        0x0004 -> if (msg.size >= 16) {
+                            val st = readU16(msg, 6)
+                            val tag = readU32(msg, 8)
+                            val len = readU32(msg, 12)
+                            log("Case UARP InfoResp status=$st tag=$tag len=$len")
+                            if (st == 0 && tag == 5 && len >= 16 && 16 + 16 <= msg.size) {
+                                val quad = intArrayOf(
+                                    readU32(msg, 16),
+                                    readU32(msg, 20),
+                                    readU32(msg, 24),
+                                    readU32(msg, 28)
+                                )
+                                log("Case Active FW = ${quad.joinToString(".")}")
+                                outcome.complete(UarpGattReadOutcome(versionQuad = quad, connectedOnMac = true))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        teardownGattOnly()
+        activeGatt = leDevice.connectGatt(appContext, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+        if (activeGatt == null) {
+            log("connectGatt returned null")
+            return UarpGattReadOutcome()
+        }
+
+        val connected = withTimeoutOrNull(connectTimeoutMs) { connectedDeferred.await() }
+        val result = if (connected != true) {
+            if (outcome.isCompleted) {
+                outcome.getCompleted()
+            } else {
+                log("Connect timed out (${connectTimeoutMs / 1000}s) on $macUpper")
+                UarpGattReadOutcome(connectedOnMac = sawConnected)
+            }
+        } else {
+            withTimeoutOrNull(8_000L) { outcome.await() } ?: run {
+                log("UARP GATT session timed out after connect (stage=$stage)")
+                UarpGattReadOutcome(connectedOnMac = true)
+            }
+        }
+        teardownGattOnly()
+        return result
     }
 
     private fun buildSetCentralReferenceTimeCommand(): ByteArray {
