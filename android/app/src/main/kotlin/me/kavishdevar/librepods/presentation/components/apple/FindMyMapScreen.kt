@@ -59,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +72,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -368,6 +370,21 @@ fun FindMyMapScreen(
             points = points,
             selected = selected,
             initialFocus = initialFocus,
+            bottomInsetPx = halfPx.roundToInt(),
+            onPinClick = { record ->
+                selected = record
+                if (isCollapsed) {
+                    scope.launch {
+                        sheetHeightPx.animateTo(
+                            targetValue = halfPx,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
+                    }
+                }
+            },
             onMapClick = {
                 scope.launch {
                     val target = if (isCollapsed) halfPx else peekPx
@@ -441,6 +458,12 @@ fun FindMyMapScreen(
                 "AirPods"
             }
         }
+
+        OsmAttribution(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 8.dp, bottom = currentHeightDp + 8.dp)
+        )
 
         Column(
             modifier = Modifier
@@ -715,10 +738,13 @@ private fun OsmMap(
     selected: String?,
     initialFocus: FindMyFocusTarget?,
     onMapClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bottomInsetPx: Int = 0,
+    onPinClick: (record: String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
+    val currentOnPinClick by rememberUpdatedState(onPinClick)
     val mapView = remember {
         MapView(context).apply {
             setTileSource(TileSourceFactory.MAPNIK)
@@ -739,6 +765,11 @@ private fun OsmMap(
     DisposableEffect(mapView) {
         mapView.onResume()
         onDispose { mapView.onPause() }
+    }
+
+    // Center on the part of the map that the bottom sheet leaves visible.
+    LaunchedEffect(mapView, bottomInsetPx) {
+        mapView.setMapCenterOffset(0, -bottomInsetPx / 2)
     }
 
     // Tint the raster tiles with the current color scheme, so the map follows Material You and dark theme.
@@ -793,7 +824,7 @@ private fun OsmMap(
                 )
                 setAnchor(Marker.ANCHOR_CENTER, MAP_PIN_ANCHOR_Y)
                 setOnMarkerClickListener { _, _ ->
-                    onMapClick()
+                    currentOnPinClick(item.record)
                     true
                 }
             }
@@ -813,6 +844,22 @@ private fun OsmMap(
     }
 
     AndroidView(factory = { mapView }, modifier = modifier)
+}
+
+/** The credit OpenStreetMap requires on every map that uses its data; opens the license page. */
+@Composable
+internal fun OsmAttribution(modifier: Modifier = Modifier) {
+    val uriHandler = LocalUriHandler.current
+    Text(
+        text = "© OpenStreetMap contributors",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.8f))
+            .clickable { runCatching { uriHandler.openUri("https://www.openstreetmap.org/copyright") } }
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    )
 }
 
 private const val MAP_PIN_WIDTH_DP = 48f

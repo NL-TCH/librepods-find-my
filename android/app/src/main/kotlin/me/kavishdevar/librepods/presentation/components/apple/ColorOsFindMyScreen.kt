@@ -52,6 +52,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -1101,6 +1102,12 @@ private fun ColorOsFindMyMapScreen(
                 onMapClick = { expanded = false },
                 modifier = Modifier.fillMaxSize()
             )
+            OsmAttribution(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(8.dp)
+            )
             Box(modifier = Modifier.padding(top = statusTop + 10.dp, start = 16.dp)) {
                 IconButton(onClick = { expanded = false }) {
                     Icon(
@@ -1138,6 +1145,7 @@ private fun ColorOsFindMyMapScreen(
                         onMapClick = { expanded = true },
                         modifier = Modifier.fillMaxSize()
                     )
+                    OsmAttribution(modifier = Modifier.align(Alignment.TopEnd).padding(8.dp))
                     if (points.isEmpty()) {
                         Box(
                             modifier = Modifier
