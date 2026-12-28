@@ -33,13 +33,19 @@ import me.kavishdevar.librepods.R
 class LeftBehindActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_IGNORE_LOCATION = "me.kavishdevar.librepods.action.LEFT_BEHIND_IGNORE_LOCATION"
+        const val EXTRA_WIFI_SSID = "librepods_wifi_ssid"
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_IGNORE_LOCATION) return
         val monitor = (context.applicationContext as? LibrePodsApplication)?.leftBehindMonitor
             ?: LeftBehindMonitor(context.applicationContext)
-        val saved = monitor.ignoreLastSeenLocationAsSafeZone()
+        val lat = intent.getDoubleExtra(LeftBehindMonitor.EXTRA_FOCUS_LAT, Double.NaN)
+        val lng = intent.getDoubleExtra(LeftBehindMonitor.EXTRA_FOCUS_LNG, Double.NaN)
+        val saved = monitor.ignoreLastSeenLocationAsSafeZone(
+            alertLocation = if (lat.isNaN() || lng.isNaN()) null else LastSeenLocation(lat, lng, 0f),
+            alertWifiSsid = intent.getStringExtra(EXTRA_WIFI_SSID)
+        )
         val msg = if (saved != null) {
             context.getString(R.string.left_behind_place_saved, saved.name)
         } else {

@@ -210,7 +210,6 @@ fun FindMyMapScreen(
 
     // Pick the newer report per component: iCloud Find My report vs local BLE/BT anchor.
     val mergedItems = remember(items, leftBehindState) {
-        val anchor = leftBehindState?.lastSeenAnchor
         val sightings = leftBehindState?.targetSightings.orEmpty()
         items.map { item ->
             val kind = when (item.record.lowercase(Locale.ROOT)) {
@@ -225,14 +224,6 @@ fun FindMyMapScreen(
                     latitude = localSighting.location.latitude,
                     longitude = localSighting.location.longitude,
                     accuracy = localSighting.location.accuracyMeters.toInt().coerceAtLeast(1),
-                    confidence = 100,
-                    sourceLabel = "Local"
-                )
-                anchor?.location != null -> FindMyPoint(
-                    publishedAtEpochMs = anchor.timestampMs,
-                    latitude = anchor.location.latitude,
-                    longitude = anchor.location.longitude,
-                    accuracy = anchor.location.accuracyMeters.toInt().coerceAtLeast(1),
                     confidence = 100,
                     sourceLabel = "Local"
                 )

@@ -577,7 +577,6 @@ internal fun buildColorOsPodsState(
                 val lbState = (context.applicationContext as? me.kavishdevar.librepods.LibrePodsApplication)
                     ?.leftBehindMonitor?.state?.value
                 val sightings = lbState?.targetSightings.orEmpty()
-                val anchor = lbState?.lastSeenAnchor
                 val arr = org.json.JSONArray()
                 items.forEach { item ->
                     val kind = when (item.record.lowercase(java.util.Locale.ROOT)) {
@@ -586,9 +585,9 @@ internal fun buildColorOsPodsState(
                         else -> me.kavishdevar.librepods.findmy.NearbyTargetKind.CASE
                     }
                     val localSighting = sightings[kind]
-                    val localLat = localSighting?.location?.latitude ?: anchor?.location?.latitude
-                    val localLon = localSighting?.location?.longitude ?: anchor?.location?.longitude
-                    val localTs = localSighting?.timestampMs ?: anchor?.timestampMs ?: 0L
+                    val localLat = localSighting?.location?.latitude
+                    val localLon = localSighting?.location?.longitude
+                    val localTs = localSighting?.timestampMs ?: 0L
                     val icloudPt = item.latest
                     val useLocal = localLat != null && localLon != null && localTs > 0L &&
                         (icloudPt == null || localTs > icloudPt.publishedAtEpochMs)
