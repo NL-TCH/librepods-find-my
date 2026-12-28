@@ -20,6 +20,7 @@ package me.kavishdevar.librepods.presentation.components.apple
 
 import android.Manifest
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -112,6 +113,8 @@ fun FindMyNearbyScreen(
     initialTarget: NearbyTargetKind = NearbyTargetKind.CASE,
     onClose: () -> Unit
 ) {
+    BackHandler(onBack = onClose)
+
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val debugMode = LocalDebugMode.current
