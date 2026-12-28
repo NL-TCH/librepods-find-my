@@ -19,7 +19,11 @@
 package me.kavishdevar.librepods.presentation.components.apple
 
 import android.content.Intent
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -61,6 +65,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -72,6 +78,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.res.ResourcesCompat
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.drawable.toDrawable
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.blur.hazeBlur
@@ -80,6 +89,7 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.data.app.ColorStyle
 import me.kavishdevar.librepods.data.app.DesignSystem
 import me.kavishdevar.librepods.debug.CaseLocationFetcher
@@ -105,6 +115,8 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import java.util.Locale
+import kotlin.math.acos
+import kotlin.math.roundToInt
 
 data class FindMyFocusTarget(
     val latitude: Double,
@@ -706,6 +718,7 @@ private fun OsmMap(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
     val mapView = remember {
         MapView(context).apply {
             setTileSource(TileSourceFactory.MAPNIK)
@@ -728,14 +741,29 @@ private fun OsmMap(
         onDispose { mapView.onPause() }
     }
 
-    LaunchedEffect(points, selected, initialFocus) {
+    // Tint the raster tiles with the current color scheme, so the map follows Material You and dark theme.
+    LaunchedEffect(mapView, colors.surface, colors.onSurface) {
+        mapView.overlayManager.tilesOverlay.setColorFilter(
+            mapTileColorFilter(surface = colors.surface, onSurface = colors.onSurface)
+        )
+        mapView.invalidate()
+    }
+
+    LaunchedEffect(points, selected, initialFocus, colors) {
         mapView.overlays.clear()
         initialFocus?.takeIf { isValidMapCoordinate(it.latitude, it.longitude) }?.let { focus ->
             val focusMarker = Marker(mapView).apply {
                 position = GeoPoint(focus.latitude, focus.longitude)
                 title = focus.label
                 snippet = "%.5f, %.5f".format(Locale.US, focus.latitude, focus.longitude)
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                icon = buildMapPin(
+                    context = context,
+                    glyph = R.drawable.ic_airpods,
+                    container = colors.tertiary,
+                    content = colors.onTertiary,
+                    outline = colors.surface
+                )
+                setAnchor(Marker.ANCHOR_CENTER, MAP_PIN_ANCHOR_Y)
                 setOnMarkerClickListener { _, _ ->
                     onMapClick()
                     true
@@ -743,13 +771,27 @@ private fun OsmMap(
             }
             mapView.overlays.add(focusMarker)
         }
-        points.forEach { (item, point) ->
+        // Draw the selected component last so it stays on top when pins overlap.
+        points.sortedBy { it.first.record == selected }.forEach { (item, point) ->
             if (!isValidMapCoordinate(point.latitude, point.longitude)) return@forEach
+            val isSelected = item.record == selected
             val marker = Marker(mapView).apply {
                 position = GeoPoint(point.latitude, point.longitude)
                 title = item.label
                 snippet = "${ago(point.publishedAtEpochMs)} · ${point.sourceLabel}"
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                icon = buildMapPin(
+                    context = context,
+                    glyph = when (item.record.lowercase(Locale.ROOT)) {
+                        "left" -> R.drawable.airpods_pro_left_notification
+                        "right" -> R.drawable.airpods_pro_right_notification
+                        else -> R.drawable.airpods_pro_case_notification
+                    },
+                    container = colors.primary,
+                    content = colors.onPrimary,
+                    outline = colors.surface,
+                    scale = if (isSelected) 1.25f else 1f
+                )
+                setAnchor(Marker.ANCHOR_CENTER, MAP_PIN_ANCHOR_Y)
                 setOnMarkerClickListener { _, _ ->
                     onMapClick()
                     true
@@ -771,6 +813,85 @@ private fun OsmMap(
     }
 
     AndroidView(factory = { mapView }, modifier = modifier)
+}
+
+private const val MAP_PIN_WIDTH_DP = 48f
+private const val MAP_PIN_HEIGHT_DP = 58f
+private const val MAP_PIN_TIP_DP = 55f
+private const val MAP_PIN_ANCHOR_Y = MAP_PIN_TIP_DP / MAP_PIN_HEIGHT_DP
+
+/** Map pin in theme colors: a round head with the component glyph and a pointed tip. */
+private fun buildMapPin(
+    context: android.content.Context,
+    @DrawableRes glyph: Int,
+    container: Color,
+    content: Color,
+    outline: Color,
+    scale: Float = 1f
+): BitmapDrawable {
+    val density = context.resources.displayMetrics.density * scale
+    val bitmap = createBitmap(
+        (MAP_PIN_WIDTH_DP * density).roundToInt(),
+        (MAP_PIN_HEIGHT_DP * density).roundToInt()
+    )
+    val canvas = android.graphics.Canvas(bitmap)
+    canvas.scale(density, density)
+
+    val cx = MAP_PIN_WIDTH_DP / 2f
+    val cy = 23f
+    val radius = 20f
+    // The tip's tangents touch the head at this angle from straight down.
+    val tangent = Math.toDegrees(acos(radius / (MAP_PIN_TIP_DP - cy)).toDouble()).toFloat()
+    val pin = android.graphics.Path().apply {
+        arcTo(cx - radius, cy - radius, cx + radius, cy + radius, 90f + tangent, 360f - 2f * tangent, true)
+        lineTo(cx, MAP_PIN_TIP_DP)
+        close()
+    }
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        strokeJoin = android.graphics.Paint.Join.ROUND
+        strokeWidth = 4f
+        style = android.graphics.Paint.Style.STROKE
+        color = outline.toArgb()
+    }
+    canvas.drawPath(pin, paint)
+    paint.style = android.graphics.Paint.Style.FILL
+    paint.color = container.toArgb()
+    canvas.drawPath(pin, paint)
+
+    ResourcesCompat.getDrawable(context.resources, glyph, context.theme)?.mutate()?.let { icon ->
+        val box = 24f
+        val ratio = icon.intrinsicWidth.toFloat() / icon.intrinsicHeight.coerceAtLeast(1)
+        val halfW = (if (ratio >= 1f) box else box * ratio) / 2f
+        val halfH = (if (ratio >= 1f) box / ratio else box) / 2f
+        icon.setTint(content.toArgb())
+        icon.setBounds(
+            (cx - halfW).roundToInt(), (cy - halfH).roundToInt(),
+            (cx + halfW).roundToInt(), (cy + halfH).roundToInt()
+        )
+        icon.draw(canvas)
+    }
+    return bitmap.toDrawable(context.resources)
+}
+
+/**
+ * Maps the light raster tiles onto the color scheme: white becomes [surface], black becomes [onSurface].
+ * This inverts the map in dark theme. Part of the original color is kept so water and parks stay recognizable.
+ */
+private fun mapTileColorFilter(surface: Color, onSurface: Color): ColorMatrixColorFilter {
+    val dark = surface.luminance() < onSurface.luminance()
+    // Inverting lightness also flips the hue; negative saturation cancels that out.
+    val matrix = ColorMatrix().apply { setSaturation(if (dark) -0.6f else 0.6f) }
+    matrix.postConcat(
+        ColorMatrix(
+            floatArrayOf(
+                surface.red - onSurface.red, 0f, 0f, 0f, onSurface.red * 255f,
+                0f, surface.green - onSurface.green, 0f, 0f, onSurface.green * 255f,
+                0f, 0f, surface.blue - onSurface.blue, 0f, onSurface.blue * 255f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    )
+    return ColorMatrixColorFilter(matrix)
 }
 
 internal fun isValidMapCoordinate(lat: Double, lon: Double): Boolean =
