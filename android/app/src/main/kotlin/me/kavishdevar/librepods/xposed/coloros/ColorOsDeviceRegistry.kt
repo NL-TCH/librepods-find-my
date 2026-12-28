@@ -1479,50 +1479,9 @@ internal fun registerColorOsControlReceiver(
                 }
                 "findmy_sync_now" -> {
                     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                        var statusMsg = ""
-                        runCatching {
-                            val keys = me.kavishdevar.librepods.debug.FindMyKeyVault(context)
-                            val account = me.kavishdevar.librepods.debug.FindMyKeyVault.forAccount(context)
-                            val locs = me.kavishdevar.librepods.debug.FindMyKeyVault.forLocation(context)
-                            val importer = me.kavishdevar.librepods.debug.PythonFindMyCloudImporter(context)
-                            me.kavishdevar.librepods.findmy.FindMyPython.ensureStarted(context)
-                            var newest = ""
-                            var reports = 0
-                            var lastLine = ""
-                            me.kavishdevar.librepods.debug.CaseLocationFetcher(
-                                context,
-                                keys,
-                                account,
-                                locs,
-                                me.kavishdevar.librepods.findmy.FindMyPython.anisette(),
-                                refreshToken = {
-                                    val body = importer.refreshTokens()
-                                    val json = runCatching { JSONObject(body) }.getOrNull()
-                                    if (json?.optBoolean("ok") == true && json.optBoolean("hasToken")) {
-                                        account.save(body)
-                                        body
-                                    } else null
-                                }
-                            ).run(24) { line ->
-                                lastLine = line
-                                if (line.startsWith("neuester:")) newest = line.removePrefix("neuester:").trim()
-                                if (line.contains("Report(s)")) {
-                                    reports = Regex("""(\d+) Report\(s\)""")
-                                        .find(line)?.groupValues?.get(1)?.toIntOrNull() ?: reports
-                                }
-                            }
-                            statusMsg = when {
-                                newest.isNotEmpty() -> newest
-                                reports > 0 -> "$reports Report(s)"
-                                else -> lastLine.ifBlank { "No new sighting" }
-                            }
-                            me.kavishdevar.librepods.debug.FindMyAutoRefresh.recordRun(context, statusMsg)
-                            Log.i(TAG, "Find My sync finished: $statusMsg")
-                        }.onFailure { err ->
-                            statusMsg = "Error: ${err.message ?: err.javaClass.simpleName}"
-                            me.kavishdevar.librepods.debug.FindMyAutoRefresh.recordRun(context, statusMsg)
-                            Log.w(TAG, "Find My sync failed", err)
-                        }
+                        val result = me.kavishdevar.librepods.debug.FindMyAutoRefresh.refresh(context)
+                        val statusMsg = me.kavishdevar.librepods.debug.FindMyAutoRefresh.describe(context, result)
+                        Log.i(TAG, "Find My sync finished: $result")
                         colorOsForceSyncFlow.value = System.nanoTime()
                         runCatching {
                             context.sendBroadcast(

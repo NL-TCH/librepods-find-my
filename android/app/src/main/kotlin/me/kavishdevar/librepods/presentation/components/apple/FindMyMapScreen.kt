@@ -52,6 +52,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,6 +67,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,13 +82,13 @@ import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.data.app.ColorStyle
 import me.kavishdevar.librepods.data.app.DesignSystem
-import me.kavishdevar.librepods.debug.CaseLocationFetcher
 import me.kavishdevar.librepods.debug.FindMyAutoRefresh
 import me.kavishdevar.librepods.debug.FindMyKeyVault
-import me.kavishdevar.librepods.debug.PythonFindMyCloudImporter
-import me.kavishdevar.librepods.findmy.FindMyPython
+import me.kavishdevar.librepods.debug.FindMyRefreshResult
+import me.kavishdevar.librepods.findmy.lookUpAddress
 import me.kavishdevar.librepods.presentation.components.primitives.MaterialButtonStyle
 import me.kavishdevar.librepods.presentation.components.primitives.StyledButton
 import me.kavishdevar.librepods.presentation.components.primitives.StyledIconButton
@@ -98,7 +100,6 @@ import me.kavishdevar.librepods.presentation.design.LocalDesign
 import me.kavishdevar.librepods.presentation.icons.LocalIcons
 import me.kavishdevar.librepods.presentation.utils.LocalDebugMode
 import me.kavishdevar.librepods.utils.SettingsSavedToast
-import org.json.JSONObject
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
@@ -127,7 +128,6 @@ fun FindMyMapScreen(
     val keys = remember(context) { FindMyKeyVault(context) }
     val account = remember(context) { FindMyKeyVault.forAccount(context) }
     val locations = remember(context) { FindMyKeyVault.forLocation(context) }
-    val importer = remember(context) { PythonFindMyCloudImporter(context) }
     val scope = rememberCoroutineScope()
 
     var items by remember { mutableStateOf<List<FindMyItem>>(emptyList()) }
@@ -136,7 +136,7 @@ fun FindMyMapScreen(
     var showLeftBehind by remember { mutableStateOf(false) }
     var showSignOut by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf<String?>(null) }
+    var needsSignIn by remember { mutableStateOf(false) }
     var autoEnabled by remember { mutableStateOf(FindMyAutoRefresh.isEnabled(context)) }
     var autoInfo by remember { mutableStateOf(FindMyAutoRefresh.lastRun(context)) }
     val detailsScroll = rememberScrollState()
@@ -145,6 +145,7 @@ fun FindMyMapScreen(
         val snapshot = withContext(Dispatchers.IO) { readItems(keys, locations) }
         items = snapshot.first
         autoInfo = FindMyAutoRefresh.lastRun(context)
+        needsSignIn = FindMyAutoRefresh.lastResult(context) == FindMyRefreshResult.SIGN_IN_REQUIRED
         autoEnabled = FindMyAutoRefresh.isEnabled(context)
     }
 
@@ -153,43 +154,7 @@ fun FindMyMapScreen(
     LaunchedEffect(initialFocus) {
         if (initialFocus != null && initialFocus.triggerFetch && account.exists() && !busy) {
             busy = true
-            status = "Refreshing location…"
-            val report = runCatching {
-                val lines = StringBuilder()
-                var newest = ""
-                var reports = 0
-                withContext(Dispatchers.IO) {
-                    FindMyPython.ensureStarted(context)
-                    CaseLocationFetcher(
-                        context,
-                        keys,
-                        account,
-                        locations,
-                        FindMyPython.anisette(),
-                        refreshToken = {
-                            val body = importer.refreshTokens()
-                            val json = runCatching { JSONObject(body) }.getOrNull()
-                            if (json?.optBoolean("ok") == true && json.optBoolean("hasToken")) {
-                                account.save(body)
-                                body
-                            } else null
-                        }
-                    ).run(24) { line ->
-                        lines.append(line).append('\n')
-                        if (line.startsWith("neuester:")) newest = line.removePrefix("neuester:").trim()
-                        if (line.contains("Report(s)")) {
-                            reports = Regex("""(\d+) Report\(s\)""")
-                                .find(line)?.groupValues?.get(1)?.toIntOrNull() ?: reports
-                        }
-                    }
-                    FindMyAutoRefresh.recordRun(
-                        context,
-                        if (newest.isNotEmpty()) newest else "$reports Report(s)"
-                    )
-                }
-                lines.toString()
-            }
-            status = summarize(report.getOrNull() ?: report.exceptionOrNull()?.message)
+            FindMyAutoRefresh.refresh(context)
             reload()
             busy = false
         }
@@ -250,6 +215,18 @@ fun FindMyMapScreen(
 
     val points = remember(mergedItems) {
         mergedItems.mapNotNull { item -> item.latest?.let { item to it } }
+    }
+
+    // Street names for the device list; coordinates only if the address cannot be looked up.
+    val places = remember { mutableStateMapOf<Pair<Double, Double>, String>() }
+    LaunchedEffect(points) {
+        points.map { (_, point) -> point.latitude to point.longitude }.distinct()
+            .filterNot { it in places }
+            .forEach { (latitude, longitude) ->
+                places[latitude to longitude] = lookUpAddress(context, latitude, longitude)
+                    ?.let { context.getString(R.string.find_my_near_place, it) }
+                    ?: "%.5f, %.5f".format(Locale.US, latitude, longitude)
+            }
     }
 
     if (showNearby) {
@@ -496,6 +473,9 @@ fun FindMyMapScreen(
                     .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (needsSignIn || !account.exists()) {
+                    SignInRequiredCard(onSignIn = onNeedsLogin)
+                }
                 if (points.isEmpty()) {
                     Text(
                         text = "No sightings yet. Once a nearby Apple device detects your AirPods, a location marker will appear here.",
@@ -517,8 +497,11 @@ fun FindMyMapScreen(
                             val subtitle = if (point == null) {
                                 "No sighting yet"
                             } else {
-                                "${ago(point.publishedAtEpochMs)} · ${point.sourceLabel} · " +
-                                    "%.5f, %.5f".format(Locale.US, point.latitude, point.longitude)
+                                listOfNotNull(
+                                    ago(point.publishedAtEpochMs),
+                                    point.sourceLabel,
+                                    places[point.latitude to point.longitude]
+                                ).joinToString(" · ")
                             }
                             styledListItem(
                                 contentText = item.label,
@@ -593,49 +576,7 @@ fun FindMyMapScreen(
                         if (busy) return@StyledButton
                         scope.launch {
                             busy = true
-                            status = null
-                            val report = runCatching {
-                                val lines = StringBuilder()
-                                var newest = ""
-                                var reports = 0
-                                withContext(Dispatchers.IO) {
-                                    FindMyPython.ensureStarted(context)
-                                    CaseLocationFetcher(
-                                        context,
-                                        keys,
-                                        account,
-                                        locations,
-                                        FindMyPython.anisette(),
-                                        refreshToken = {
-                                            val body = importer.refreshTokens()
-                                            val json = runCatching { JSONObject(body) }.getOrNull()
-                                            if (json?.optBoolean("ok") == true &&
-                                                json.optBoolean("hasToken")
-                                            ) {
-                                                account.save(body)
-                                                body
-                                            } else {
-                                                null
-                                            }
-                                        }
-                                    ).run(24) { line ->
-                                        lines.append(line).append('\n')
-                                        if (line.startsWith("neuester:")) {
-                                            newest = line.removePrefix("neuester:").trim()
-                                        }
-                                        if (line.contains("Report(s)")) {
-                                            reports = Regex("""(\d+) Report\(s\)""")
-                                                .find(line)?.groupValues?.get(1)?.toIntOrNull() ?: reports
-                                        }
-                                    }
-                                    FindMyAutoRefresh.recordRun(
-                                        context,
-                                        if (newest.isNotEmpty()) newest else "$reports Report(s)"
-                                    )
-                                }
-                                lines.toString()
-                            }
-                            status = summarize(report.getOrNull() ?: report.exceptionOrNull()?.message)
+                            FindMyAutoRefresh.refresh(context)
                             reload()
                             busy = false
                         }
@@ -653,14 +594,6 @@ fun FindMyMapScreen(
                     )
                 }
 
-                status?.let {
-                    Text(
-                        text = it,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                }
 
                 // iCloud Account Section
                 StyledList(
@@ -681,18 +614,33 @@ fun FindMyMapScreen(
                     OwnerKeepAliveSection()
                 }
 
-                if (!account.exists()) {
-                    Text(
-                        text = "Sign-in required to fetch iCloud reports. Tap to sign in.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp)
-                            .clickable(onClick = onNeedsLogin)
-                    )
-                }
             }
+        }
+    }
+}
+
+@Composable
+private fun SignInRequiredCard(onSignIn: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .background(MaterialTheme.colorScheme.errorContainer)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.find_my_sign_in_needed),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onErrorContainer
+        )
+        StyledButton(
+            onClick = onSignIn,
+            backdrop = rememberLayerBackdrop(),
+            materialButtonStyle = MaterialButtonStyle.Filled,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(stringResource(R.string.find_my_sign_in_action))
         }
     }
 }

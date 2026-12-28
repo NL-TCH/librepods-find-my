@@ -581,8 +581,14 @@
     <string name="settings_saved_toast_description">Show a brief confirmation toast whenever a setting is changed in LibrePods or ColorOS.</string>
     <string name="find_my_last_seen">Last seen</string>
     <string name="find_my_refresh_no_keys">No Find My keys stored</string>
-    <string name="find_my_refresh_nothing_new">%1$d report(s), nothing new</string>
-    <string name="find_my_refresh_error">Error: %1$s</string>
+    <string name="find_my_just_now">Just now</string>
+    <string name="find_my_near_place">near %1$s</string>
+    <string name="find_my_sign_in_needed">Your iCloud session has expired. Sign in again to keep receiving locations.</string>
+    <string name="find_my_sign_in_action">Sign in again</string>
+    <string name="find_my_refresh_updated">Locations updated</string>
+    <string name="find_my_refresh_no_sightings">No new sightings</string>
+    <string name="find_my_refresh_sign_in">Session expired, sign in again</string>
+    <string name="find_my_refresh_failed">Refresh failed, check your connection</string>
     <string name="left_behind_channel_name">Left-behind alerts</string>
     <string name="left_behind_channel_description">Notifies you when your AirPods or charging case were left behind</string>
     <string name="left_behind_title">%1$s left behind</string>

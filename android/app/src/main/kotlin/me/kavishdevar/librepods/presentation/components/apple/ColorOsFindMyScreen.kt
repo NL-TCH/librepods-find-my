@@ -127,7 +127,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.kavishdevar.librepods.core.R as coreR
 import me.kavishdevar.librepods.core.devices.ComponentStatus
-import me.kavishdevar.librepods.debug.CaseLocationFetcher
 import me.kavishdevar.librepods.debug.FindMyAutoRefresh
 import me.kavishdevar.librepods.debug.FindMyKeyVault
 import me.kavishdevar.librepods.debug.PythonFindMyCloudImporter
@@ -138,7 +137,6 @@ import me.kavishdevar.librepods.findmy.CaseSoundPhase
 import me.kavishdevar.librepods.findmy.CaseSoundPlayer
 import me.kavishdevar.librepods.findmy.FindMyAccountManager
 import me.kavishdevar.librepods.findmy.FindMyAccountSummary
-import me.kavishdevar.librepods.findmy.FindMyPython
 import me.kavishdevar.librepods.findmy.NearbyFinder
 import me.kavishdevar.librepods.findmy.NearbyProximityLevel
 import me.kavishdevar.librepods.findmy.NearbyTargetKind
@@ -893,7 +891,6 @@ private fun ColorOsFindMyMapScreen(
     val keys = remember(context) { FindMyKeyVault(context) }
     val account = remember(context) { FindMyKeyVault.forAccount(context) }
     val locations = remember(context) { FindMyKeyVault.forLocation(context) }
-    val importer = remember(context) { PythonFindMyCloudImporter(context) }
     val scope = rememberCoroutineScope()
     val colors = COUITheme.colorScheme
 
@@ -1005,42 +1002,7 @@ private fun ColorOsFindMyMapScreen(
         scope.launch {
             busy = true
             status = loc("Synchronizing location…", "Standort wird synchronisiert…")
-            val report = runCatching {
-                val lines = StringBuilder()
-                var newest = ""
-                var reports = 0
-                withContext(Dispatchers.IO) {
-                    FindMyPython.ensureStarted(context)
-                    CaseLocationFetcher(
-                        context,
-                        keys,
-                        account,
-                        locations,
-                        FindMyPython.anisette(),
-                        refreshToken = {
-                            val body = importer.refreshTokens()
-                            val json = runCatching { JSONObject(body) }.getOrNull()
-                            if (json?.optBoolean("ok") == true && json.optBoolean("hasToken")) {
-                                account.save(body)
-                                body
-                            } else null
-                        }
-                    ).run(24) { line ->
-                        lines.append(line).append('\n')
-                        if (line.startsWith("neuester:")) newest = line.removePrefix("neuester:").trim()
-                        if (line.contains("Report(s)")) {
-                            reports = Regex("""(\d+) Report\(s\)""")
-                                .find(line)?.groupValues?.get(1)?.toIntOrNull() ?: reports
-                        }
-                    }
-                    FindMyAutoRefresh.recordRun(
-                        context,
-                        if (newest.isNotEmpty()) newest else "$reports Report(s)"
-                    )
-                }
-                lines.toString()
-            }
-            status = summarize(report.getOrNull() ?: report.exceptionOrNull()?.message)
+            status = FindMyAutoRefresh.describe(context, FindMyAutoRefresh.refresh(context))
             reload()
             busy = false
         }

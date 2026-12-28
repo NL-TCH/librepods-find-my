@@ -29,8 +29,6 @@ import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.Address
-import android.location.Geocoder
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -1549,48 +1547,7 @@ class LeftBehindMonitor(context: Context) {
     }
 
     private suspend fun resolveAddressLine(location: LastSeenLocation): String? =
-        withContext(Dispatchers.IO) {
-            if (!Geocoder.isPresent()) return@withContext null
-            val geocoder = Geocoder(appContext, Locale.getDefault())
-            withTimeoutOrNull(2_500L) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    suspendCancellableCoroutine<String?> { cont ->
-                        runCatching {
-                            geocoder.getFromLocation(
-                                location.latitude,
-                                location.longitude,
-                                1,
-                                object : Geocoder.GeocodeListener {
-                                    override fun onGeocode(addresses: MutableList<Address>) {
-                                        if (cont.isActive) cont.resume(formatAddress(addresses.firstOrNull()))
-                                    }
-
-                                    override fun onError(errorMessage: String?) {
-                                        if (cont.isActive) cont.resume(null)
-                                    }
-                                }
-                            )
-                        }.onFailure { if (cont.isActive) cont.resume(null) }
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    runCatching {
-                        formatAddress(geocoder.getFromLocation(location.latitude, location.longitude, 1)?.firstOrNull())
-                    }.getOrNull()
-                }
-            }
-        }
-
-    private fun formatAddress(addr: Address?): String? {
-        if (addr == null) return null
-        val street = listOfNotNull(addr.thoroughfare, addr.subThoroughfare).joinToString(" ").trim()
-        val city = addr.locality ?: addr.subAdminArea
-        return listOfNotNull(
-            street.takeIf { it.isNotBlank() },
-            city?.takeIf { it.isNotBlank() }
-        ).joinToString(", ").takeIf { it.isNotBlank() }
-            ?: addr.getAddressLine(0)?.takeIf { it.isNotBlank() }
-    }
+        lookUpAddress(appContext, location.latitude, location.longitude)
 
     private fun findMatchingSafeZone(
         location: LastSeenLocation?,

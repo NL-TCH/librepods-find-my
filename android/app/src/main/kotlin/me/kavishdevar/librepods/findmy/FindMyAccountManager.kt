@@ -216,6 +216,7 @@ object FindMyAccountManager {
      */
     fun notifyKeysRecovered(context: Context) {
         val appCtx = context.applicationContext
+        FindMyAutoRefresh.clearLastResult(appCtx)
         FindMyBeaconMatcher.invalidateCache()
         runCatching {
             val app = appCtx as? LibrePodsApplication ?: LibrePodsApplication.instance

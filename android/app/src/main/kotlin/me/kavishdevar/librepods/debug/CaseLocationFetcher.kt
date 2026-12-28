@@ -27,12 +27,17 @@ import me.kavishdevar.librepods.core.findmy.BeaconRatchet
 import me.kavishdevar.librepods.core.findmy.FindMyFetcher
 import me.kavishdevar.librepods.core.findmy.FindMyKeyImport
 import me.kavishdevar.librepods.core.findmy.FindMyReportDecryptor
+import me.kavishdevar.librepods.core.findmy.FindMySighting
+import me.kavishdevar.librepods.core.findmy.mergeSightings
 import me.kavishdevar.librepods.findmy.AnisetteHeaders
 import me.kavishdevar.librepods.findmy.FindMyPython
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** How a location refresh ended, so callers do not have to interpret the log. */
+enum class FindMyRefreshResult { UPDATED, NO_SIGHTINGS, NO_KEYS, SIGN_IN_REQUIRED, FAILED }
 
 /**
  * Holt den Standort eines importierten Beacons aus Apples Netzwerk.
@@ -76,16 +81,16 @@ class CaseLocationFetcher(
         hours: Long,
         preferredName: String = "Case",
         log: (String) -> Unit
-    ) = withContext(Dispatchers.IO) {
+    ): FindMyRefreshResult = withContext(Dispatchers.IO) {
         val keysPayload = keyVault.load()
         if (keysPayload == null) {
             log("No Find My keys stored - sign in to iCloud and recover them first")
-            return@withContext
+            return@withContext FindMyRefreshResult.NO_KEYS
         }
         val accountPayload = accountVault.load()
         if (accountPayload == null) {
             log("No iCloud session stored - sign in first")
-            return@withContext
+            return@withContext FindMyRefreshResult.SIGN_IN_REQUIRED
         }
 
         val account = runCatching { JSONObject(accountPayload) }.getOrNull()
@@ -93,14 +98,14 @@ class CaseLocationFetcher(
         val token = account?.optString("searchPartyToken").orEmpty()
         if (dsid.isEmpty() || token.isEmpty()) {
             log("iCloud session is incomplete - sign in again")
-            return@withContext
+            return@withContext FindMyRefreshResult.SIGN_IN_REQUIRED
         }
         log("Konto: dsid ok, Token len=${token.length}")
 
         val entries = materials(keysPayload)
         if (entries.isEmpty()) {
             log("No usable Find My keys stored")
-            return@withContext
+            return@withContext FindMyRefreshResult.NO_KEYS
         }
         // **Alle Records abfragen, nicht nur einen.** Case, linke und rechte Bud werden
         // unabhaengig voneinander gesehen; nur der Case zu fragen laesst zwei Drittel der
@@ -159,7 +164,7 @@ class CaseLocationFetcher(
 
         if (ids.isEmpty()) {
             log("Could not derive any key IDs")
-            return@withContext
+            return@withContext FindMyRefreshResult.FAILED
         }
         log(
             "Fenster: $hours h · ${targets.size} Record(s) · primary $primaryTotal · " +
@@ -179,16 +184,15 @@ class CaseLocationFetcher(
             FindMyPython.ensureStarted(context)
             FindMyPython.anisette()
         }
-        val headers = anisetteHeaders(source, log) ?: return@withContext
+        val headers = anisetteHeaders(source, log)
+            ?: return@withContext FindMyRefreshResult.FAILED
 
         val authorization = "Basic " + Base64.encodeToString(
             "$dsid:$token".toByteArray(Charsets.UTF_8), Base64.NO_WRAP
         )
         var httpStatus = 0
         var received = 0
-        val decrypted = mutableListOf<FindMyReportDecryptor.DecryptedReport>()
-        val records = mutableMapOf<Long, String>()
-        val steps = mutableMapOf<Long, Int>()
+        val sightings = mutableListOf<FindMySighting>()
 
         // Ein einzelner Retry nach einer Token-Erneuerung. Als Zustand statt als Rekursion:
         // ein Selbstaufruf im `withContext`-Block hat die Typinferenz in die Kniee gezwungen,
@@ -249,7 +253,11 @@ class CaseLocationFetcher(
                     ""
                 }
                 log("HTTP $httpStatus · ${result.error}$hint")
-                return@withContext
+                return@withContext if (httpStatus == 401) {
+                    FindMyRefreshResult.SIGN_IN_REQUIRED
+                } else {
+                    FindMyRefreshResult.FAILED
+                }
             }
             received += result.reports.size
 
@@ -293,60 +301,82 @@ class CaseLocationFetcher(
                     return@forEach
                 }
 
-                decrypted += clear
-                records[clear.publishedAtEpochMs] = namesById[report.id] ?: "?"
-                steps[clear.publishedAtEpochMs] = key.index
+                sightings += FindMySighting(
+                    record = namesById[report.id].orEmpty(),
+                    publishedAtEpochMs = clear.publishedAtEpochMs,
+                    latitude = clear.latitude,
+                    longitude = clear.longitude,
+                    accuracyMeters = clear.horizontalAccuracyMeters,
+                    confidence = clear.confidence,
+                    step = key.index,
+                    extended = clear.extended
+                )
             }
         }
 
         log(
             "HTTP $httpStatus · $primaryTotal primary + $secondaryTotal secondary in " +
                 "${deviceSets.size} Eintrag/Einträgen · $received Report(s), " +
-                "${decrypted.size} entschlüsselt"
+                "${sightings.size} entschlüsselt"
         )
 
-        val newest = decrypted.maxByOrNull { it.publishedAtEpochMs }
+        val newest = sightings.maxByOrNull { it.publishedAtEpochMs }
         if (newest == null) {
             log("kein Report im Fenster - bei $hours h durchaus normal, wenn er in iPhone-Nähe war")
-            return@withContext
+            return@withContext FindMyRefreshResult.NO_SIGHTINGS
         }
         log(
             "neuester: ${iso.format(Date(newest.publishedAtEpochMs))} · " +
                 "${"%.6f".format(Locale.US, newest.latitude)}, " +
                 "${"%.6f".format(Locale.US, newest.longitude)} · " +
-                "±${newest.horizontalAccuracyMeters} m · confidence ${newest.confidence} · " +
-                "${records[newest.publishedAtEpochMs]}, step ${steps[newest.publishedAtEpochMs]}" +
+                "±${newest.accuracyMeters} m · confidence ${newest.confidence} · " +
+                "${newest.record}, step ${newest.step}" +
                 if (newest.extended) " · 89-Byte" else ""
         )
 
         // **Fuer die Anzeige sichern.** Der Bericht oben verschwindet mit dem Log; der
         // Standort soll einen Neustart ueberleben, ohne dass neu abgerufen werden muss.
-        runCatching { locationVault.save(serialise(hours, decrypted, records, steps)) }
+        // Merged with earlier sightings, so a component without a new report keeps its last location.
+        val saved = runCatching {
+            locationVault.save(serialise(hours, mergeSightings(storedSightings(), sightings)))
+        }
             .onSuccess { log("Standort gesichert (" + FindMyKeyVault.LOCATION_PATH + ")") }
             .onFailure { log("Standort nicht sicherbar: " + it.javaClass.simpleName) }
+        if (saved.isSuccess) FindMyRefreshResult.UPDATED else FindMyRefreshResult.FAILED
     }
 
-    /** Die gefundenen Punkte als JSON - neueste zuerst, hoechstens [MAX_STORED]. */
-    private fun serialise(
-        hours: Long,
-        reports: List<FindMyReportDecryptor.DecryptedReport>,
-        records: Map<Long, String>,
-        steps: Map<Long, Int>
-    ): String {
+    private fun storedSightings(): List<FindMySighting> = runCatching {
+        val reports = JSONObject(locationVault.load() ?: return emptyList()).getJSONArray("reports")
+        (0 until reports.length()).map { reports.getJSONObject(it) }.map {
+            FindMySighting(
+                record = it.optString("record"),
+                publishedAtEpochMs = it.getLong("publishedAt"),
+                latitude = it.getDouble("latitude"),
+                longitude = it.getDouble("longitude"),
+                accuracyMeters = it.optInt("accuracy"),
+                confidence = it.optInt("confidence"),
+                step = it.optInt("step", -1),
+                extended = it.optBoolean("extended")
+            )
+        }
+    }.getOrDefault(emptyList())
+
+    /** Die gefundenen Punkte als JSON - neueste zuerst. */
+    private fun serialise(hours: Long, sightings: List<FindMySighting>): String {
         val array = org.json.JSONArray()
-        reports.sortedByDescending { it.publishedAtEpochMs }.take(MAX_STORED).forEach { report ->
+        sightings.forEach { sighting ->
             array.put(
                 JSONObject()
-                    .put("publishedAt", report.publishedAtEpochMs)
-                    .put("latitude", report.latitude)
-                    .put("longitude", report.longitude)
-                    .put("accuracy", report.horizontalAccuracyMeters)
-                    .put("confidence", report.confidence)
+                    .put("publishedAt", sighting.publishedAtEpochMs)
+                    .put("latitude", sighting.latitude)
+                    .put("longitude", sighting.longitude)
+                    .put("accuracy", sighting.accuracyMeters)
+                    .put("confidence", sighting.confidence)
                     // Welcher Record es war, getrennt vom Ratchet-Schritt: die Anzeige gruppiert
                     // danach (Case / links / rechts), der Schritt ist nur Diagnose.
-                    .put("record", records[report.publishedAtEpochMs] ?: "")
-                    .put("step", steps[report.publishedAtEpochMs] ?: -1)
-                    .put("extended", report.extended)
+                    .put("record", sighting.record)
+                    .put("step", sighting.step)
+                    .put("extended", sighting.extended)
             )
         }
         return JSONObject()
@@ -417,7 +447,6 @@ class CaseLocationFetcher(
 
     private companion object {
         const val MAX_IDS_PER_REQUEST = 256
-        const val MAX_STORED = 50
         const val PRIMARY_STEP_MS = 15L * 60_000L
         const val SECONDARY_STEP_MS = 24L * 60L * 60_000L
     }

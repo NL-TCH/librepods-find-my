@@ -283,8 +283,14 @@
     <string name="settings_saved_toast_description">Zeigt eine kurze Bestätigung an, sobald eine Einstellung in LibrePods oder ColorOS geändert wird.</string>
     <string name="find_my_last_seen">Zuletzt gesehen</string>
     <string name="find_my_refresh_no_keys">Keine Find-My-Schlüssel gespeichert</string>
-    <string name="find_my_refresh_nothing_new">%1$d Report(s), nichts Neues</string>
-    <string name="find_my_refresh_error">Fehler: %1$s</string>
+    <string name="find_my_just_now">Gerade eben</string>
+    <string name="find_my_near_place">bei %1$s</string>
+    <string name="find_my_sign_in_needed">Deine iCloud-Sitzung ist abgelaufen. Melde dich erneut an, um weiterhin Standorte zu erhalten.</string>
+    <string name="find_my_sign_in_action">Erneut anmelden</string>
+    <string name="find_my_refresh_updated">Standorte aktualisiert</string>
+    <string name="find_my_refresh_no_sightings">Keine neuen Sichtungen</string>
+    <string name="find_my_refresh_sign_in">Sitzung abgelaufen, bitte erneut anmelden</string>
+    <string name="find_my_refresh_failed">Aktualisierung fehlgeschlagen, bitte Verbindung prüfen</string>
     <string name="left_behind_channel_name">Zurücklass-Warnungen</string>
     <string name="left_behind_channel_description">Benachrichtigungen, wenn AirPods oder das Ladecase zurückgelassen wurden</string>
     <string name="left_behind_title">%1$s zurückgelassen</string>
