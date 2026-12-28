@@ -281,4 +281,25 @@
     <string name="hide_launcher_icon_description">Blendet LibrePods auf dem Startbildschirm und im App-Drawer aus. Du kannst die App weiterhin über LSPosed / Vector öffnen.</string>
     <string name="settings_saved_toast_toggle">„Settings saved“-Toast anzeigen</string>
     <string name="settings_saved_toast_description">Zeigt eine kurze Bestätigung an, sobald eine Einstellung in LibrePods oder ColorOS geändert wird.</string>
+    <string name="find_my_last_seen">Zuletzt gesehen</string>
+    <string name="find_my_refresh_no_keys">Keine Find-My-Schlüssel gespeichert</string>
+    <string name="find_my_refresh_nothing_new">%1$d Report(s), nichts Neues</string>
+    <string name="find_my_refresh_error">Fehler: %1$s</string>
+    <string name="left_behind_channel_name">Zurücklass-Warnungen</string>
+    <string name="left_behind_channel_description">Benachrichtigungen, wenn AirPods oder das Ladecase zurückgelassen wurden</string>
+    <string name="left_behind_title">%1$s zurückgelassen</string>
+    <string name="left_behind_body">%1$s: %2$s in der Nähe von %3$s.</string>
+    <string name="left_behind_body_since">%1$s: %2$s seit %3$s in der Nähe von %4$s.</string>
+    <string name="left_behind_unknown_place">einem unbekannten Ort</string>
+    <string name="left_behind_last_seen_label">%1$s (zuletzt gesehen)</string>
+    <string name="left_behind_action_show_on_map">Auf Karte zeigen</string>
+    <string name="left_behind_action_ignore_place">Diesen Ort ignorieren</string>
+    <string name="left_behind_all_parts">AirPods (Case &amp; Buds)</string>
+    <string name="left_behind_part_case">Ladecase</string>
+    <string name="left_behind_part_left">Linker AirPod</string>
+    <string name="left_behind_part_right">Rechter AirPod</string>
+    <string name="left_behind_ignored_place">Ignorierter Ort</string>
+    <string name="left_behind_place_saved">Ort als Safe Zone „%1$s“ gespeichert</string>
+    <string name="left_behind_no_saved_place">Kein gespeicherter Ort vorhanden</string>
+    <string name="left_behind_no_current_location">Kein aktueller Standort verfügbar. Bitte Standortberechtigung und GPS prüfen.</string>
 </resources>

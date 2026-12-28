@@ -201,10 +201,10 @@ class LeftBehindMonitor(context: Context) {
         val nm = notificationManager ?: return
         val channel = NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
-            "Zurücklass-Warnungen",
+            appContext.getString(R.string.left_behind_channel_name),
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Benachrichtigungen, wenn AirPods oder das Ladecase zurückgelassen wurden"
+            description = appContext.getString(R.string.left_behind_channel_description)
             enableVibration(true)
             setShowBadge(true)
         }
@@ -237,7 +237,7 @@ class LeftBehindMonitor(context: Context) {
         } else {
             refreshKeyStatus()
             if (isConnectedNow) {
-                scope.launch { captureAnchorNow(source = "Aktiviert (verbunden)", force = true) }
+                scope.launch { captureAnchorNow(source = "Enabled (connected)", force = true) }
             } else {
                 recomputeAndSyncTrigger()
             }
@@ -303,7 +303,7 @@ class LeftBehindMonitor(context: Context) {
         val deviceName = deviceNameOf(device)
         scope.launch {
             captureAnchorNow(
-                source = "Bluetooth verbunden",
+                source = "Bluetooth connected",
                 budStateOverride = budState,
                 deviceNameOverride = deviceName,
                 force = true
@@ -320,7 +320,7 @@ class LeftBehindMonitor(context: Context) {
                 val active = activeAppleDevice()
                 if (active != null && active.connectionState.value == ConnectionState.CONNECTED) {
                     captureAnchorNow(
-                        source = "Aktiv verbunden",
+                        source = "Actively connected",
                         budStateOverride = readBudState(active),
                         deviceNameOverride = deviceNameOf(active),
                         force = false
@@ -346,7 +346,7 @@ class LeftBehindMonitor(context: Context) {
             wifiSsid = readCurrentWifiSsid(),
             budState = newBuds,
             deviceName = deviceNameOf(device),
-            source = "AAP Bud-Status"
+            source = "AAP bud status"
         )).copy(
             timestampMs = System.currentTimeMillis(),
             budState = newBuds,
@@ -378,7 +378,7 @@ class LeftBehindMonitor(context: Context) {
         scope.launch {
             // Letzten Standort direkt beim Trennen festhalten
             captureAnchorNow(
-                source = "Bluetooth getrennt",
+                source = "Bluetooth disconnected",
                 budStateOverride = budState,
                 deviceNameOverride = devName,
                 force = true
@@ -441,7 +441,7 @@ class LeftBehindMonitor(context: Context) {
     ): Result<SafeZone> {
         val loc = fetchBestLocation(allowActiveFix = true)
             ?: _state.value.lastSeenAnchor?.location
-            ?: return Result.failure(IllegalStateException("Kein aktueller Standort verfügbar. Bitte Standortberechtigung und GPS prüfen."))
+            ?: return Result.failure(IllegalStateException(appContext.getString(R.string.left_behind_no_current_location)))
         val wifi = if (includeWifi) readCurrentWifiSsid() else null
         val zone = addSafeZone(
             name = name,
@@ -461,7 +461,7 @@ class LeftBehindMonitor(context: Context) {
         cancelAlertNotification()
         if (existing != null) return existing
         val defaultName = buildString {
-            append("Ignorierter Ort")
+            append(appContext.getString(R.string.left_behind_ignored_place))
             anchor.wifiSsid?.takeIf { it.isNotBlank() }?.let { append(" ($it)") }
         }
         return addSafeZone(
@@ -501,7 +501,7 @@ class LeftBehindMonitor(context: Context) {
         scope.launch {
             // Falls noch kein Anker vorliegt, aktuellen Standort als Test-Anker sichern
             if (_state.value.lastSeenAnchor?.location == null) {
-                captureAnchorNow(source = "Test-Simulation", force = true)
+                captureAnchorNow(source = "Test simulation", force = true)
             }
             runVerificationScan(simulated = true)
         }
@@ -543,7 +543,7 @@ class LeftBehindMonitor(context: Context) {
         if (!hasLocationPermission()) {
             Log.w(TAG, "Kann Exit-Trigger nicht aktivieren: Standortberechtigung fehlt")
             _state.value = _state.value.copy(
-                triggerDetail = "Standortberechtigung fehlt für Exit-Trigger"
+                triggerDetail = "Location permission missing for exit trigger"
             )
             return
         }
@@ -600,9 +600,9 @@ class LeftBehindMonitor(context: Context) {
         )
         _state.value = _state.value.copy(
             triggerDetail = if (registeredAny) {
-                "Aktiv (${radius} m Radius um Anker)"
+                "Active (${radius} m radius around anchor)"
             } else {
-                "Kein aktiver Standort-Provider verfügbar"
+                "No active location provider available"
             }
         )
     }
@@ -727,7 +727,7 @@ class LeftBehindMonitor(context: Context) {
                         matchedDetails = emptyMap(),
                         suppressedBySafeZone = null,
                         alerted = false,
-                        summary = "Abgebrochen: Keine BeaconStore-Keys importiert. Ohne Keys ist keine zuverlässige Erkennung geschlossener Cases möglich."
+                        summary = "Aborted: no BeaconStore keys imported. Closed cases cannot be detected reliably without keys."
                     )
                     store.saveLastOutcome(outcome)
                     _state.value = _state.value.copy(
@@ -736,7 +736,7 @@ class LeftBehindMonitor(context: Context) {
                         isScanningNow = false,
                         scanSecondsRemaining = 0,
                         lastScanOutcome = outcome,
-                        triggerDetail = "BeaconStore-Keys erforderlich"
+                        triggerDetail = "BeaconStore keys required"
                     )
                     recomputeStatusOnly()
                     return@launch
@@ -783,9 +783,9 @@ class LeftBehindMonitor(context: Context) {
                 val scanner = adapter?.bluetoothLeScanner
                 if (adapter == null || !adapter.isEnabled || scanner == null || !hasScanPermission()) {
                     val reason = when {
-                        !hasScanPermission() -> "BLUETOOTH_SCAN-Berechtigung fehlt"
-                        adapter == null || !adapter.isEnabled -> "Bluetooth ist deaktiviert"
-                        else -> "BLE-Scanner nicht verfügbar"
+                        !hasScanPermission() -> "BLUETOOTH_SCAN permission missing"
+                        adapter == null || !adapter.isEnabled -> "Bluetooth is turned off"
+                        else -> "BLE scanner not available"
                     }
                     val outcome = LeftBehindScanOutcome(
                         timestampMs = System.currentTimeMillis(),
@@ -796,7 +796,7 @@ class LeftBehindMonitor(context: Context) {
                         matchedDetails = emptyMap(),
                         suppressedBySafeZone = null,
                         alerted = false,
-                        summary = "Verifikations-Scan nicht möglich: $reason"
+                        summary = "Verification scan not possible: $reason"
                     )
                     store.saveLastOutcome(outcome)
                     _state.value = _state.value.copy(
@@ -815,7 +815,7 @@ class LeftBehindMonitor(context: Context) {
                     isScanningNow = true,
                     scanSecondsRemaining = (VERIFY_SCAN_DURATION_MS / 1000L).toInt(),
                     triggerStatus = LeftBehindTriggerStatus.VERIFYING_15S,
-                    triggerDetail = "15s-Ratchet-Scan (${table.byMac.size} Ziel-MACs) …"
+                    triggerDetail = "15s ratchet scan (${table.byMac.size} target MACs)…"
                 )
 
                 val matchedTargets = ConcurrentHashMap.newKeySet<NearbyTargetKind>()
@@ -839,7 +839,7 @@ class LeftBehindMonitor(context: Context) {
                 if (!simulated) {
                     val active = activeAppleDevice()
                     if (active != null && active.connectionState.value == ConnectionState.CONNECTED) {
-                        expectedTargets.forEach { markMatched(it, "Aktiv verbunden") }
+                        expectedTargets.forEach { markMatched(it, "Actively connected") }
                     }
                     val kaState = (appContext as? me.kavishdevar.librepods.LibrePodsApplication)
                         ?.ownerKeepAliveManager
@@ -850,7 +850,7 @@ class LeftBehindMonitor(context: Context) {
                         if (kaState.lastCaseSightingMs > 0L && sightingAgeMs in 0L..RECENT_CASE_SIGHTING_GRACE_MS) {
                             markMatched(
                                 NearbyTargetKind.CASE,
-                                "Frische Owner/BLE-Sichtung (vor ${sightingAgeMs / 1000}s)"
+                                "Recent owner/BLE sighting (${sightingAgeMs / 1000}s ago)"
                             )
                         }
                     }
@@ -1134,7 +1134,7 @@ class LeftBehindMonitor(context: Context) {
                 kinds = coveredKinds,
                 location = currentScanLoc,
                 timestampMs = now,
-                source = if (simulated) "BLE-Scan (Lokal)" else "15s-Scan (Lokal)"
+                source = if (simulated) "BLE scan (local)" else "15s scan (local)"
             )
         }
 
@@ -1147,7 +1147,7 @@ class LeftBehindMonitor(context: Context) {
                 wifiSsid = readCurrentWifiSsid() ?: anchor?.wifiSsid,
                 budState = anchor?.budState ?: BudPresenceState(),
                 deviceName = anchor?.deviceName,
-                source = if (simulated) "Test-Scan bestätigt (bei dir)" else "15s-Scan bestätigt (bei dir)"
+                source = if (simulated) "Test scan confirmed (with you)" else "15s scan confirmed (with you)"
             )
             persistAnchor(updatedAnchor)
             store.setNotifiedForCurrentSeparation(false)
@@ -1156,7 +1156,7 @@ class LeftBehindMonitor(context: Context) {
                 lastDistanceMeters = 0f
             )
 
-            val summary = "Alle erwarteten Teile gefunden (${formatKinds(matchedTargets)}) — Anker wandert mit."
+            val summary = "All expected parts found (${formatKinds(matchedTargets)}); anchor moved along."
             val outcome = LeftBehindScanOutcome(
                 timestampMs = now,
                 simulated = simulated,
@@ -1171,7 +1171,7 @@ class LeftBehindMonitor(context: Context) {
             store.saveLastOutcome(outcome)
             _state.value = _state.value.copy(
                 lastScanOutcome = outcome,
-                triggerDetail = "Bei dir erkannt — neuer Exit-Trigger gesetzt"
+                triggerDetail = "Detected with you; new exit trigger set"
             )
             if (!isConnectedNow && _state.value.enabled) {
                 rearmExitTrigger()
@@ -1186,7 +1186,7 @@ class LeftBehindMonitor(context: Context) {
         if (!simulated && !anchor?.wifiSsid.isNullOrBlank() &&
             anchor?.wifiSsid.equals(currentWifi, ignoreCase = true)
         ) {
-            val summary = "Fehlalarm unterdrückt: Weiterhin im selben WLAN „$currentWifi“ wie der Anker."
+            val summary = "False alarm suppressed: still on the same Wi-Fi \"$currentWifi\" as the anchor."
             val outcome = LeftBehindScanOutcome(
                 timestampMs = now,
                 simulated = false,
@@ -1194,14 +1194,14 @@ class LeftBehindMonitor(context: Context) {
                 matchedTargets = matchedTargets,
                 missingTargets = missingTargets,
                 matchedDetails = matchedDetails,
-                suppressedBySafeZone = "WLAN $currentWifi",
+                suppressedBySafeZone = "Wi-Fi $currentWifi",
                 alerted = false,
                 summary = summary
             )
             store.saveLastOutcome(outcome)
             _state.value = _state.value.copy(
                 lastScanOutcome = outcome,
-                triggerDetail = "Im selben WLAN ($currentWifi) – kein Alarm"
+                triggerDetail = "On the same Wi-Fi ($currentWifi), no alert"
             )
             if (!isConnectedNow && _state.value.enabled) rearmExitTrigger()
             Log.i(TAG, summary)
@@ -1211,7 +1211,7 @@ class LeftBehindMonitor(context: Context) {
         // 2) Wenn der 15s-BLE-Scan im Hintergrund buchstäblich 0 Pakete von irgendeinem Gerät erhielt,
         //    hat Android/ColorOS den Hintergrund-BLE-Scan gedrosselt -> keinen blinden Fehlalarm auslösen!
         if (!simulated && totalBlePacketsSeen == 0 && matchedTargets.isEmpty()) {
-            val summary = "Verifikation übersprungen: BLE-Scan lieferte 0 Pakete (System-Drosselung im Hintergrund) – Fehlalarm verhindert."
+            val summary = "Verification skipped: the BLE scan returned 0 packets (background throttling by the system); false alarm prevented."
             val outcome = LeftBehindScanOutcome(
                 timestampMs = now,
                 simulated = false,
@@ -1226,7 +1226,7 @@ class LeftBehindMonitor(context: Context) {
             store.saveLastOutcome(outcome)
             _state.value = _state.value.copy(
                 lastScanOutcome = outcome,
-                triggerDetail = "BLE-Scan gedrosselt (0 Pakete) – erneut scharf"
+                triggerDetail = "BLE scan throttled (0 packets); re-armed"
             )
             if (!isConnectedNow && _state.value.enabled) rearmExitTrigger()
             Log.w(TAG, summary)
@@ -1244,7 +1244,7 @@ class LeftBehindMonitor(context: Context) {
             _state.value.safeZones
         )
         if (matchingZone != null) {
-            val summary = "Fehlend: ${formatKinds(missingTargets)} — unterdrückt durch Safe Zone „${matchingZone.name}“."
+            val summary = "Missing: ${formatKinds(missingTargets)}; suppressed by Safe Zone \"${matchingZone.name}\"."
             val outcome = LeftBehindScanOutcome(
                 timestampMs = now,
                 simulated = simulated,
@@ -1260,7 +1260,7 @@ class LeftBehindMonitor(context: Context) {
             _state.value = _state.value.copy(
                 lastScanOutcome = outcome,
                 matchingSafeZoneName = matchingZone.name,
-                triggerDetail = "Safe Zone „${matchingZone.name}“ aktiv"
+                triggerDetail = "Safe Zone \"${matchingZone.name}\" active"
             )
             Log.i(TAG, summary)
             return
@@ -1282,11 +1282,11 @@ class LeftBehindMonitor(context: Context) {
         }
 
         val summary = buildString {
-            append("Zurückgelassen: ${formatKinds(missingTargets)}")
+            append("Left behind: ${formatKinds(missingTargets)}")
             if (matchedTargets.isNotEmpty()) {
-                append(" (gefunden: ${formatKinds(matchedTargets)})")
+                append(" (found: ${formatKinds(matchedTargets)})")
             }
-            if (shouldNotify) append(" — Warnung ausgelöst!")
+            if (shouldNotify) append("; alert sent")
         }
         val outcome = LeftBehindScanOutcome(
             timestampMs = now,
@@ -1302,7 +1302,7 @@ class LeftBehindMonitor(context: Context) {
         store.saveLastOutcome(outcome)
         _state.value = _state.value.copy(
             lastScanOutcome = outcome,
-            triggerDetail = "Warnung für ${formatKinds(missingTargets)} ausgelöst"
+            triggerDetail = "Alert sent for ${formatKinds(missingTargets)}"
         )
         Log.w(TAG, summary)
     }
@@ -1324,19 +1324,19 @@ class LeftBehindMonitor(context: Context) {
 
         val whatText = formatKinds(missingTargets)
         val deviceTitle = anchor?.deviceName?.takeIf { it.isNotBlank() } ?: "AirPods"
-        val title = "$whatText zurückgelassen"
+        val title = appContext.getString(R.string.left_behind_title, whatText)
 
         val sinceStr = anchor?.timestampMs?.takeIf { it > 0L }?.let {
             SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it))
         }
         val placeStr = addressLine ?: anchor?.location?.let {
             "%.5f, %.5f".format(Locale.US, it.latitude, it.longitude)
-        } ?: "Unbekannter Ort"
+        } ?: appContext.getString(R.string.left_behind_unknown_place)
 
-        val body = buildString {
-            append("$deviceTitle: $whatText")
-            if (sinceStr != null) append(" seit $sinceStr")
-            append(" in der Nähe von $placeStr.")
+        val body = if (sinceStr != null) {
+            appContext.getString(R.string.left_behind_body_since, deviceTitle, whatText, sinceStr, placeStr)
+        } else {
+            appContext.getString(R.string.left_behind_body, deviceTitle, whatText, placeStr)
         }
 
         // Aktion 1: „Auf Karte zeigen“ -> öffnet normale LibrePods Find-My-Karte direkt auf lastSeenLocation
@@ -1344,7 +1344,7 @@ class LeftBehindMonitor(context: Context) {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(EXTRA_OPEN_FIND_MY, true)
             putExtra(EXTRA_TRIGGER_FETCH, true)
-            putExtra(EXTRA_FOCUS_LABEL, "$whatText (zuletzt gesehen)")
+            putExtra(EXTRA_FOCUS_LABEL, appContext.getString(R.string.left_behind_last_seen_label, whatText))
             anchor?.location?.let {
                 putExtra(EXTRA_FOCUS_LAT, it.latitude)
                 putExtra(EXTRA_FOCUS_LNG, it.longitude)
@@ -1377,8 +1377,8 @@ class LeftBehindMonitor(context: Context) {
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setAutoCancel(true)
             .setContentIntent(mapPendingIntent)
-            .addAction(0, "Auf Karte zeigen", mapPendingIntent)
-            .addAction(0, "Diesen Ort ignorieren", ignorePendingIntent)
+            .addAction(0, appContext.getString(R.string.left_behind_action_show_on_map), mapPendingIntent)
+            .addAction(0, appContext.getString(R.string.left_behind_action_ignore_place), ignorePendingIntent)
             .build()
 
         runCatching { nm.notify(NOTIFICATION_ID, notification) }
@@ -1644,13 +1644,13 @@ class LeftBehindMonitor(context: Context) {
 
     private fun formatKinds(kinds: Set<NearbyTargetKind>): String {
         if (kinds.containsAll(setOf(NearbyTargetKind.CASE, NearbyTargetKind.LEFT_BUD, NearbyTargetKind.RIGHT_BUD))) {
-            return "AirPods (Case & Buds)"
+            return appContext.getString(R.string.left_behind_all_parts)
         }
         return kinds.sortedBy { it.ordinal }.joinToString(" & ") {
             when (it) {
-                NearbyTargetKind.CASE -> "Ladecase"
-                NearbyTargetKind.LEFT_BUD -> "Linker AirPod"
-                NearbyTargetKind.RIGHT_BUD -> "Rechter AirPod"
+                NearbyTargetKind.CASE -> appContext.getString(R.string.left_behind_part_case)
+                NearbyTargetKind.LEFT_BUD -> appContext.getString(R.string.left_behind_part_left)
+                NearbyTargetKind.RIGHT_BUD -> appContext.getString(R.string.left_behind_part_right)
             }
         }.ifBlank { "AirPods" }
     }

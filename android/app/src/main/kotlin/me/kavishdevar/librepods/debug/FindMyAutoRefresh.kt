@@ -26,6 +26,7 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import me.kavishdevar.librepods.R
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -133,7 +134,7 @@ class FindMyRefreshWorker(
         // Ohne Ablagen gibt es nichts abzufragen - und der Worker soll nicht mit einem Fehler
         // neu geplant werden, nur weil der Nutzer den Import noch nicht gemacht hat.
         if (!keys.exists() || !account.exists()) {
-            FindMyAutoRefresh.recordRun(context, "keine Ablage")
+            FindMyAutoRefresh.recordRun(context, context.getString(R.string.find_my_refresh_no_keys))
             return Result.success()
         }
 
@@ -169,13 +170,13 @@ class FindMyRefreshWorker(
             }
             FindMyAutoRefresh.recordRun(
                 context,
-                if (newest.isNotEmpty()) newest else "$reports Report(s), nichts Neues"
+                if (newest.isNotEmpty()) newest else context.getString(R.string.find_my_refresh_nothing_new, reports)
             )
             Result.success()
         } catch (t: Throwable) {
             // Ein Netzwerk- oder Emulatorfehler ist voruebergehend: WorkManager versucht es
             // mit Backoff erneut, statt die Automatik stillschweigend sterben zu lassen.
-            FindMyAutoRefresh.recordRun(context, "Fehler: ${t.javaClass.simpleName}")
+            FindMyAutoRefresh.recordRun(context, context.getString(R.string.find_my_refresh_error, t.javaClass.simpleName))
             Result.retry()
         }
     }

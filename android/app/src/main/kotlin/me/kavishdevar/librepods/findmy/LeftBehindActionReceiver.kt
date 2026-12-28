@@ -23,6 +23,7 @@ import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import me.kavishdevar.librepods.LibrePodsApplication
+import me.kavishdevar.librepods.R
 
 /**
  * Verarbeitet Direkt-Aktionen aus der „Zurückgelassen“-Benachrichtigung:
@@ -40,9 +41,9 @@ class LeftBehindActionReceiver : BroadcastReceiver() {
             ?: LeftBehindMonitor(context.applicationContext)
         val saved = monitor.ignoreLastSeenLocationAsSafeZone()
         val msg = if (saved != null) {
-            "Ort als Safe Zone „${saved.name}“ gespeichert"
+            context.getString(R.string.left_behind_place_saved, saved.name)
         } else {
-            "Kein gespeicherter Ort vorhanden"
+            context.getString(R.string.left_behind_no_saved_place)
         }
         Toast.makeText(context.applicationContext, msg, Toast.LENGTH_SHORT).show()
     }

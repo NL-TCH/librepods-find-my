@@ -79,12 +79,12 @@ class CaseLocationFetcher(
     ) = withContext(Dispatchers.IO) {
         val keysPayload = keyVault.load()
         if (keysPayload == null) {
-            log("keine Beacon-Ablage - erst iCloud-Import und Escrow-Abruf")
+            log("No Find My keys stored - sign in to iCloud and recover them first")
             return@withContext
         }
         val accountPayload = accountVault.load()
         if (accountPayload == null) {
-            log("keine Konto-Ablage - erst anmelden (der Snapshot wird beim Abruf gesichert)")
+            log("No iCloud session stored - sign in first")
             return@withContext
         }
 
@@ -92,14 +92,14 @@ class CaseLocationFetcher(
         val dsid = account?.optString("dsid").orEmpty()
         val token = account?.optString("searchPartyToken").orEmpty()
         if (dsid.isEmpty() || token.isEmpty()) {
-            log("Konto-Ablage ohne dsid/searchPartyToken - neu anmelden")
+            log("iCloud session is incomplete - sign in again")
             return@withContext
         }
         log("Konto: dsid ok, Token len=${token.length}")
 
         val entries = materials(keysPayload)
         if (entries.isEmpty()) {
-            log("kein Schlüsselmaterial in der Ablage")
+            log("No usable Find My keys stored")
             return@withContext
         }
         // **Alle Records abfragen, nicht nur einen.** Case, linke und rechte Bud werden
@@ -158,7 +158,7 @@ class CaseLocationFetcher(
         }
 
         if (ids.isEmpty()) {
-            log("keine IDs ableitbar")
+            log("Could not derive any key IDs")
             return@withContext
         }
         log(
@@ -244,7 +244,7 @@ class CaseLocationFetcher(
                 // Das ist die eine Lage, in der ein neuer Login wirklich noetig ist - und der
                 // Log soll sie von „Header fehlten" unterscheiden.
                 val hint = if (httpStatus == 401) {
-                    " - Token abgelaufen, einmal neu anmelden"
+                    " - token expired, sign in again"
                 } else {
                     ""
                 }
@@ -388,16 +388,16 @@ class CaseLocationFetcher(
         log: (String) -> Unit
     ): Map<String, String>? {
         if (source == null) {
-            log("keine Anisette-Quelle - ohne Header antwortet Apple mit 401")
+            log("No Anisette source - Apple answers 401 without its headers")
             return null
         }
         val json = runCatching { source.headersJson(false, "") }
             .onFailure {
-                log("Anisette-Header fehlgeschlagen: ${it.javaClass.simpleName}: ${it.message}")
+                log("Anisette headers failed: ${it.javaClass.simpleName}: ${it.message}")
             }
             .getOrNull()
         if (json.isNullOrBlank()) {
-            log("Anisette-Header leer - Abruf abgebrochen")
+            log("Anisette headers empty - request aborted")
             return null
         }
         val map = runCatching {
@@ -405,7 +405,7 @@ class CaseLocationFetcher(
             object0.keys().asSequence().associateWith { object0.optString(it) }
         }.getOrNull()
         if (map.isNullOrEmpty()) {
-            log("Anisette-Header nicht lesbar - Abruf abgebrochen")
+            log("Anisette headers unreadable - request aborted")
             return null
         }
         log(
