@@ -50,6 +50,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -71,6 +72,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -292,6 +294,7 @@ fun FindMyNearbyScreen(
             ProximityRadarCard(
                 reading = focused,
                 isScanning = state.isScanning,
+                isMaterial = design.system == DesignSystem.Material,
                 cardRadius = cardRadius
             )
 
@@ -446,6 +449,7 @@ fun FindMyNearbyScreen(
 private fun ProximityRadarCard(
     reading: NearbyTargetReading,
     isScanning: Boolean,
+    isMaterial: Boolean,
     cardRadius: androidx.compose.ui.unit.Dp
 ) {
     val activeColor by animateColorAsState(
@@ -527,7 +531,14 @@ private fun ProximityRadarCard(
                 modifier = Modifier.size(188.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
+                if (isMaterial) {
+                    MaterialSignalGauge(
+                        fraction = animatedFraction,
+                        color = activeColor,
+                        isScanning = isScanning,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else Canvas(modifier = Modifier.fillMaxSize()) {
                     val center = Offset(size.width / 2f, size.height / 2f)
                     val maxR = size.minDimension / 2f - 8.dp.toPx()
 
@@ -622,6 +633,41 @@ private fun ProximityRadarCard(
                 textAlign = TextAlign.Center
             )
         }
+    }
+}
+
+/** Material 3 Expressive gauge: fills up with the signal, or searches while there is none. */
+@Composable
+private fun MaterialSignalGauge(
+    fraction: Float,
+    color: Color,
+    isScanning: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val stroke = remember(density) {
+        Stroke(width = with(density) { 10.dp.toPx() }, cap = StrokeCap.Round)
+    }
+    val trackColor = MaterialTheme.colorScheme.secondaryContainer
+    if (fraction <= 0f && isScanning) {
+        CircularWavyProgressIndicator(
+            modifier = modifier,
+            color = color,
+            trackColor = trackColor,
+            stroke = stroke,
+            trackStroke = stroke,
+            wavelength = 36.dp
+        )
+    } else {
+        CircularWavyProgressIndicator(
+            progress = { fraction },
+            modifier = modifier,
+            color = color,
+            trackColor = trackColor,
+            stroke = stroke,
+            trackStroke = stroke,
+            wavelength = 36.dp
+        )
     }
 }
 
@@ -1091,7 +1137,18 @@ private fun DebugRow(label: String, value: String) {
     }
 }
 
+@Composable
 private fun proximityColor(level: NearbyProximityLevel, stale: Boolean): Color {
+    if (LocalDesign.current.system == DesignSystem.Material) {
+        val scheme = MaterialTheme.colorScheme
+        return when {
+            stale -> scheme.outline
+            level == NearbyProximityLevel.IMMEDIATE || level == NearbyProximityLevel.VERY_NEAR -> scheme.primary
+            level == NearbyProximityLevel.NEAR -> scheme.secondary
+            level == NearbyProximityLevel.FAR -> scheme.tertiary
+            else -> scheme.outline
+        }
+    }
     if (stale || level == NearbyProximityLevel.NO_SIGNAL || level == NearbyProximityLevel.SIGNAL_LOST) {
         return Color(0xFF788496)
     }
