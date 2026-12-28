@@ -163,7 +163,7 @@ fun FindMyLoginCard(
             setStatus(null)
         } else {
             setStatus(
-                json?.optString("message").orEmpty()
+                json?.text("message").orEmpty()
                     .ifBlank { context.getString(R.string.find_my_login_no_devices) },
                 isError = true
             )
@@ -201,7 +201,7 @@ fun FindMyLoginCard(
                     else -> setStatus(context.getString(R.string.find_my_login_unexpected_status, status), isError = true)
                 }
             } else {
-                val rawErr = json?.optString("message").orEmpty()
+                val rawErr = json?.text("message").orEmpty()
                     .ifBlank { context.getString(R.string.find_my_login_failed) }
                 val formatted = if (rawErr.contains("ec=-20970") && rawErr.contains("beforePassword=True")) {
                     context.getString(R.string.find_my_login_account_rejected) + "\n\n" + rawErr
@@ -226,7 +226,7 @@ fun FindMyLoginCard(
                 setStatus(null)
             } else {
                 setStatus(
-                    json?.optString("message").orEmpty()
+                    json?.text("message").orEmpty()
                         .ifBlank { context.getString(R.string.find_my_login_code_request_failed) },
                     isError = true
                 )
@@ -244,7 +244,7 @@ fun FindMyLoginCard(
             val json = runCatching { JSONObject(body) }.getOrNull()
             when {
                 json?.optBoolean("ok") != true -> setStatus(
-                    json?.optString("message").orEmpty()
+                    json?.text("message").orEmpty()
                         .ifBlank { context.getString(R.string.find_my_login_code_failed) },
                     isError = true
                 )
@@ -278,7 +278,7 @@ fun FindMyLoginCard(
             } else {
                 addLog(redact(body))
                 setStatus(
-                    json?.optString("message").orEmpty()
+                    json?.text("message").orEmpty()
                         .ifBlank { context.getString(R.string.find_my_login_recover_failed) },
                     isError = true
                 )
@@ -774,7 +774,7 @@ internal fun parseMethods(array: JSONArray?): List<Triple<Int, String, String?>>
         Triple(
             item.optInt("index", index),
             item.optString("type", "?"),
-            item.optString("label").takeIf { it.isNotEmpty() }
+            item.text("label").takeIf { it.isNotEmpty() }
         )
     }
 }
