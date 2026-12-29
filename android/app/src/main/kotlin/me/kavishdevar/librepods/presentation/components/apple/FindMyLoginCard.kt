@@ -20,23 +20,33 @@ package me.kavishdevar.librepods.presentation.components.apple
 
 import androidx.annotation.StringRes
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -56,18 +66,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
@@ -83,6 +97,7 @@ import me.kavishdevar.librepods.presentation.components.primitives.MaterialButto
 import me.kavishdevar.librepods.presentation.components.primitives.StyledButton
 import me.kavishdevar.librepods.presentation.components.primitives.StyledList
 import me.kavishdevar.librepods.presentation.design.LocalDesign
+import me.kavishdevar.librepods.presentation.icons.LocalIcons
 import me.kavishdevar.librepods.presentation.utils.LocalDebugMode
 import org.json.JSONArray
 import org.json.JSONObject
@@ -382,7 +397,10 @@ internal fun FindMyLoginContent(
                     materialButtonStyle = MaterialButtonStyle.Normal,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(stringResource(R.string.find_my_login_start_over))
+                    Text(
+                        text = stringResource(R.string.find_my_login_start_over),
+                        color = appleTextColor(MaterialTheme.colorScheme.onSurface, enabled = !busy)
+                    )
                 }
             }
 
@@ -432,7 +450,9 @@ private fun StepHeader(step: FindMyLoginStep, busy: Boolean) {
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.primary
         )
-        if (busy) {
+        if (isAppleDesign()) {
+            AppleStepIndicator(current = step.ordinal, total = total, busy = busy)
+        } else if (busy) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         } else {
             val progress by animateFloatAsState((step.ordinal + 1f) / total, label = "loginProgress")
@@ -497,11 +517,10 @@ private fun AccountStep(
         onSignIn(appleId.trim().lowercase(java.util.Locale.ROOT), secret)
     }
 
-    OutlinedTextField(
+    LoginField(
         value = appleId,
         onValueChange = { appleId = it },
-        label = { Text(stringResource(R.string.find_my_login_account_field)) },
-        singleLine = true,
+        label = stringResource(R.string.find_my_login_account_field),
         enabled = !busy,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
         modifier = Modifier
@@ -556,12 +575,13 @@ private fun TwoFactorStep(
         modifier = Modifier.fillMaxWidth()
     ) {
         Text(
-            stringResource(
+            text = stringResource(
                 if (codeRequested) R.string.find_my_login_resend_code else R.string.find_my_login_send_code
-            )
+            ),
+            color = appleTextColor(MaterialTheme.colorScheme.onSecondaryContainer, enabled = !busy)
         )
     }
-    OutlinedTextField(
+    LoginField(
         value = code,
         onValueChange = { input ->
             code = input.filter(Char::isDigit).take(TWO_FACTOR_CODE_LENGTH)
@@ -571,9 +591,8 @@ private fun TwoFactorStep(
                 code = ""
             }
         },
-        label = { Text(stringResource(R.string.find_my_login_code_field)) },
-        supportingText = { Text(stringResource(R.string.find_my_login_code_hint)) },
-        singleLine = true,
+        label = stringResource(R.string.find_my_login_code_field),
+        supportingText = stringResource(R.string.find_my_login_code_hint),
         enabled = !busy,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
         modifier = Modifier
@@ -670,7 +689,8 @@ private fun ChoiceRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        RadioButton(selected = selected, onClick = null, enabled = enabled)
+        val isApple = isAppleDesign()
+        if (!isApple) RadioButton(selected = selected, onClick = null, enabled = enabled)
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
@@ -685,6 +705,14 @@ private fun ChoiceRow(
                 )
             }
         }
+        if (isApple && selected) {
+            Icon(
+                imageVector = LocalIcons.current.Check,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
     }
 }
 
@@ -698,14 +726,13 @@ private fun SecretField(
     modifier: Modifier = Modifier
 ) {
     var visible by remember { mutableStateOf(false) }
-    OutlinedTextField(
+    LoginField(
         value = value,
         onValueChange = onValueChange,
-        label = { Text(label) },
-        singleLine = true,
+        label = label,
         enabled = enabled,
         visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
-        trailingIcon = {
+        trailingContent = {
             TextButton(onClick = { visible = !visible }, enabled = enabled) {
                 Text(stringResource(if (visible) R.string.find_my_login_hide else R.string.find_my_login_show))
             }
@@ -716,9 +743,151 @@ private fun SecretField(
     )
 }
 
+/** Text field that follows the design system, with the masking and autofill that sign-in needs. */
+@Composable
+private fun LoginField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    enabled: Boolean,
+    keyboardOptions: KeyboardOptions,
+    modifier: Modifier = Modifier,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    supportingText: String? = null,
+    trailingContent: (@Composable () -> Unit)? = null
+) {
+    if (!isAppleDesign()) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = { Text(label) },
+            supportingText = supportingText?.let { { Text(it) } },
+            singleLine = true,
+            enabled = enabled,
+            visualTransformation = visualTransformation,
+            trailingIcon = trailingContent,
+            keyboardOptions = keyboardOptions,
+            keyboardActions = keyboardActions,
+            modifier = modifier
+        )
+        return
+    }
+
+    val scheme = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            enabled = enabled,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                color = scheme.onSurface.copy(alpha = if (enabled) 1f else 0.4f)
+            ),
+            cursorBrush = SolidColor(scheme.primary),
+            visualTransformation = visualTransformation,
+            keyboardOptions = keyboardOptions,
+            keyboardActions = keyboardActions,
+            decorationBox = { innerTextField ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 58.dp)
+                        .background(scheme.onSurface.copy(alpha = 0.07f), RoundedCornerShape(20.dp))
+                        .padding(start = 16.dp, end = if (trailingContent == null) 16.dp else 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        if (value.isNotEmpty()) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box {
+                            if (value.isEmpty()) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            innerTextField()
+                        }
+                    }
+                    trailingContent?.invoke()
+                }
+            },
+            modifier = modifier
+        )
+        supportingText?.let {
+            Text(
+                text = it,
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
+    }
+}
+
+/** One capsule per step; the current one pulses while a request is running. */
+@Composable
+private fun AppleStepIndicator(current: Int, total: Int, busy: Boolean) {
+    val pulse = if (busy) {
+        rememberInfiniteTransition(label = "loginBusy").animateFloat(
+            initialValue = 1f,
+            targetValue = 0.3f,
+            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+            label = "loginBusyAlpha"
+        ).value
+    } else {
+        1f
+    }
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics {
+                if (busy) progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+            },
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        repeat(total) { index ->
+            val color = when {
+                index < current -> scheme.primary
+                index == current -> scheme.primary.copy(alpha = pulse)
+                else -> scheme.onSurface.copy(alpha = 0.12f)
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(4.dp)
+                    .background(color, CircleShape)
+            )
+        }
+    }
+}
+
+/** The glass button sets no text color, and drops its tint while disabled. */
+@Composable
+private fun appleTextColor(color: Color, enabled: Boolean): Color = when {
+    !isAppleDesign() -> Color.Unspecified
+    enabled -> color
+    else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+}
+
+@Composable
+private fun isAppleDesign(): Boolean = LocalDesign.current.system == DesignSystem.Apple
+
 @Composable
 private fun PrimaryButton(text: String, enabled: Boolean, backdrop: Backdrop, onClick: () -> Unit) {
-    val isMaterial = LocalDesign.current.system == DesignSystem.Material
+    val design = LocalDesign.current.system
     StyledButton(
         onClick = onClick,
         enabled = enabled,
@@ -731,7 +900,11 @@ private fun PrimaryButton(text: String, enabled: Boolean, backdrop: Backdrop, on
             text = text,
             style = MaterialTheme.typography.labelLarge,
             // The Material button picks its own content color, including the disabled one.
-            color = if (isMaterial) Color.Unspecified else MaterialTheme.colorScheme.onPrimary
+            color = when (design) {
+                DesignSystem.Material -> Color.Unspecified
+                DesignSystem.Apple -> appleTextColor(MaterialTheme.colorScheme.onPrimary, enabled)
+                else -> MaterialTheme.colorScheme.onPrimary
+            }
         )
     }
 }
