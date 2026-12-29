@@ -621,6 +621,37 @@ fun FindMyMapScreen(
 
 @Composable
 private fun SignInRequiredCard(onSignIn: () -> Unit) {
+    if (LocalDesign.current.system == DesignSystem.Apple) {
+        // Same list style as the rest of the sheet, so the glass stays visible around it.
+        StyledList(surfaceColor = Color.Transparent) {
+            item { _, _ ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.find_my_sign_in_needed),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    StyledButton(
+                        onClick = onSignIn,
+                        backdrop = rememberLayerBackdrop(),
+                        surfaceColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = stringResource(R.string.find_my_sign_in_action),
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
