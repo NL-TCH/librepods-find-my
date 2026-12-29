@@ -80,6 +80,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import me.kavishdevar.librepods.core.devices.Battery
 import me.kavishdevar.librepods.core.devices.ComponentStatus
 import me.kavishdevar.librepods.data.app.DesignSystem
 import me.kavishdevar.librepods.findmy.BudSoundPlayer
@@ -164,6 +165,7 @@ fun FindMyNearbyScreen(
         }
     }
 
+    val batteries = rememberFindMyBatteries()
     val focused = state.targets[selectedTarget] ?: NearbyTargetReading(kind = selectedTarget)
     val cardRadius = if (isGlass) 28.dp else 20.dp
 
@@ -328,6 +330,7 @@ fun FindMyNearbyScreen(
 
                     TargetSelectionCard(
                         reading = reading,
+                        battery = batteries[kind],
                         selected = selectedTarget == kind,
                         isGlass = isGlass,
                         isPlaying = rowPlaying,
@@ -628,6 +631,7 @@ private fun ProximityRadarCard(
 @Composable
 private fun TargetSelectionCard(
     reading: NearbyTargetReading,
+    battery: Battery?,
     selected: Boolean,
     isGlass: Boolean,
     isPlaying: Boolean,
@@ -733,6 +737,8 @@ private fun TargetSelectionCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+
+                battery?.let { FindMyBatteryBadge(it, Modifier.padding(horizontal = 10.dp)) }
 
                 // Inline circular Speaker / Busy / Stop button (matching ColorOS 17)
                 val btnBg = when {

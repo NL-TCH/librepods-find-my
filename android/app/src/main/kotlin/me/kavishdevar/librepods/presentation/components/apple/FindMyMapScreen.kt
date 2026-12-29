@@ -213,12 +213,7 @@ fun FindMyMapScreen(
         val anchor = leftBehindState?.lastSeenAnchor
         val sightings = leftBehindState?.targetSightings.orEmpty()
         items.map { item ->
-            val kind = when (item.record.lowercase(Locale.ROOT)) {
-                "left" -> me.kavishdevar.librepods.findmy.NearbyTargetKind.LEFT_BUD
-                "right" -> me.kavishdevar.librepods.findmy.NearbyTargetKind.RIGHT_BUD
-                else -> me.kavishdevar.librepods.findmy.NearbyTargetKind.CASE
-            }
-            val localSighting = sightings[kind]
+            val localSighting = sightings[item.targetKind()]
             val localPoint = when {
                 localSighting != null -> FindMyPoint(
                     publishedAtEpochMs = localSighting.timestampMs,
@@ -247,6 +242,8 @@ fun FindMyMapScreen(
             item.copy(latest = winner)
         }
     }
+
+    val batteries = rememberFindMyBatteries()
 
     val points = remember(mergedItems) {
         mergedItems.mapNotNull { item -> item.latest?.let { item to it } }
@@ -509,7 +506,7 @@ fun FindMyMapScreen(
                 if (mergedItems.isNotEmpty()) {
                     StyledList(
                         title = "Devices",
-                        key = mergedItems to selected,
+                        key = Triple(mergedItems, selected, batteries),
                         surfaceColor = Color.Transparent
                     ) {
                         mergedItems.forEach { item ->
@@ -526,6 +523,9 @@ fun FindMyMapScreen(
                                 orientation = StyledListItemOrientation.Vertical,
                                 enabled = point != null,
                                 selected = selected == item.record,
+                                trailingContent = batteries[item.targetKind()]?.let { battery ->
+                                    { FindMyBatteryBadge(battery) }
+                                },
                                 onClick = { selected = if (selected == item.record) null else item.record }
                             )
                         }
@@ -695,6 +695,12 @@ fun FindMyMapScreen(
             }
         }
     }
+}
+
+private fun FindMyItem.targetKind() = when (record.lowercase(Locale.ROOT)) {
+    "left" -> me.kavishdevar.librepods.findmy.NearbyTargetKind.LEFT_BUD
+    "right" -> me.kavishdevar.librepods.findmy.NearbyTargetKind.RIGHT_BUD
+    else -> me.kavishdevar.librepods.findmy.NearbyTargetKind.CASE
 }
 
 @Composable
